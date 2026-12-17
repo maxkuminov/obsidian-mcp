@@ -40,7 +40,7 @@ Refs #456. Read `proposal.md`, `design.md` (D1–D4, L1–L6, Q1–Q2) and `spec
 
 ## 6. Gates
 
-- [ ] 6.1 `pytest tests` with `OMCP_SECURITY_EVENTS_STRICT=1` (the suite's default) and `make test-integration`, because `tests/integration/test_oauth_cimd_pg.py` asserts on `client_id_submitted`.
+- [ ] 6.1 `pytest tests`, once more with `OMCP_SECURITY_EVENTS_STRICT=1` set for the whole run (strict mode is otherwise enabled per test through `strict_fields()`, so a forgotten helper on an untested-in-strict path only shows up this way), and `make test-integration`, because `tests/integration/test_oauth_cimd_pg.py` asserts on `client_id_submitted`.
 - [ ] 6.2 `openspec validate oauth-log-no-caller-text --strict`.
 - [ ] 6.3 `openspec-verifier`, then an adversarial Codex pass (auth and logging surface). The framing for Codex: a false negative here ships a credential to the shared log sink, and a false positive costs an operator one field, never a response.
 - [ ] 6.4 Archive (`openspec archive oauth-log-no-caller-text -y`) and docs as the last commits. One PR, `Closes #456`.
