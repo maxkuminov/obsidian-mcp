@@ -32,7 +32,7 @@ The log formatter SHALL emit only a fixed set of field names declared in one mod
 #### Scenario: An unresolved identifier is still recorded, in a submitted field
 
 - **WHEN** a login names a user that does not exist and a token request names a client that does not exist
-- **THEN** each record SHALL carry the submitted identifier in the correspondingly suffixed field — the login's username verbatim within its bound, and the token request's client identifier only as its `submitted_tag` — and the unsuffixed field SHALL be absent from that record
+- **THEN** each record SHALL carry the submitted identifier in the correspondingly suffixed field — the login's username verbatim within its bound, and the token request's client identifier, when it does not begin with `https://`, only as its `submitted_tag` — and the unsuffixed field SHALL be absent from that record
 
 #### Scenario: The same field name is resolved on the success path
 
@@ -42,7 +42,7 @@ The log formatter SHALL emit only a fixed set of field names declared in one mod
 #### Scenario: A field the emitting path lacks is simply absent
 
 - **WHEN** a refresh-token request is refused before any grant or client row resolves
-- **THEN** the record SHALL carry its reason and the submitted client id, SHALL omit the grant and user fields, and SHALL NOT carry placeholder or empty values for them
+- **THEN** the record SHALL carry its reason and, when the request supplied a client identifier that does not begin with `https://`, that identifier's `submitted_tag`, SHALL omit the grant and user fields, and SHALL NOT carry placeholder or empty values for them
 
 #### Scenario: An administrator acting on another account is distinguishable
 
@@ -75,31 +75,39 @@ The log formatter SHALL emit only a fixed set of field names declared in one mod
 
 ## ADDED Requirements
 
-### Requirement: Unresolved client identifiers and client names SHALL be logged only as a submitted tag
-The `client_id_submitted` and `client_name_submitted` fields SHALL carry only the value of one function, `submitted_tag`, and MUST NOT carry any substring of the caller's text. For a string value, `submitted_tag` SHALL return `sha:` followed by the first 8 lowercase hexadecimal characters of the SHA-256 digest of the value's UTF-8 encoding, then `/`, then the class `hex` when the value consists only of hexadecimal digits, `b64url` when it consists only of `A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`, and `text` otherwise, then `/` and the value's length in characters capped at 999999. For the empty string it SHALL return `empty/0`, and for a non-string it SHALL return nothing, so that the field is absent. The tag SHALL be unkeyed, so that identical values produce identical tags across processes and deployments. The shared helper that derives the OAuth submitted-client fields and the dynamic client registration record SHALL obtain the value from this function. The rule that an `https://` client identifier is logged only as `cimd_host` and `cimd_ref` SHALL be unchanged.
+### Requirement: Unresolved client identifiers and client names SHALL be logged only as a keyed submitted tag
+The `client_id_submitted` and `client_name_submitted` fields SHALL carry only the value of one function, `submitted_tag`, and MUST NOT carry the caller's text or any part of it copied from the input. For a non-empty string, `submitted_tag` SHALL return `tag:` followed by the first 8 lowercase hexadecimal characters of HMAC-SHA256 over the value's UTF-8 encoding under a key derived from `SECRET_KEY` for this purpose only, then `/`, then the class `hex` when the value consists only of hexadecimal digits, `b64url` when it consists only of `A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`, and `text` otherwise, then `/` and the value's length in characters capped at 999999. For the empty string it SHALL return `empty/0`. For a non-string, or when no key can be derived, it SHALL return nothing, so that the field is absent, and it SHALL NOT raise. Identical values SHALL produce identical tags under the same `SECRET_KEY`. The shared helper that derives the OAuth submitted-client fields and the dynamic client registration record SHALL obtain the value from this function. The existing rules SHALL be unchanged: an `https://` client identifier is logged only as `cimd_host` and `cimd_ref`, a submitted identifier is not logged once a client row has resolved, and a request that supplied no identifier records no `client_id_submitted`.
 
 #### Scenario: A pasted access token is not logged
-- **WHEN** a `/token` request names as `client_id` a 64-character hexadecimal string equal to a live access token and is refused before any client row resolves
-- **THEN** the `oauth_token_refused` record SHALL carry `client_id_submitted` equal to `sha:` plus 8 hex characters plus `/hex/64`
-- **AND** no field, message or rendered line of any record emitted for the request SHALL contain any 12-character substring of that token
+- **WHEN** an `authorization_code` request to `/token` omits `code` and names as `client_id` a 64-character hexadecimal canary that matches no client, and the event's allowance is available
+- **THEN** the `oauth_token_refused` record SHALL carry `client_id_submitted` equal to `submitted_tag` of the canary, which ends in `/hex/64`
+- **AND** no field, message or rendered line of any record emitted for the request SHALL contain any 12-character substring of the canary
 
 #### Scenario: Identical submitted values correlate
-- **WHEN** two refused `/authorize` requests name the same unknown `client_id`
-- **THEN** both `oauth_authorize_refused` records SHALL carry the identical `client_id_submitted` tag
+- **WHEN** two such `/token` requests name the same non-`https://` unknown `client_id`
+- **THEN** both `oauth_token_refused` records SHALL carry the identical `client_id_submitted` tag
+
+#### Scenario: The tag depends on the key
+- **WHEN** `submitted_tag` is computed for the same value under two different `SECRET_KEY` values
+- **THEN** the two digests SHALL differ, and neither SHALL equal the first 8 hexadecimal characters of the plain SHA-256 of the value
 
 #### Scenario: A registered client name is tagged
 - **WHEN** a dynamic client registration succeeds with `client_name` `Some Connector`
-- **THEN** the `oauth_client_registered` record SHALL carry `client_name_submitted` `sha:<8 hex>/text/14` and SHALL NOT contain the string `Some Connector`
+- **THEN** the `oauth_client_registered` record SHALL carry `client_name_submitted` matching `tag:<8 hex>/text/14` and SHALL NOT contain the string `Some Connector`
+
+#### Scenario: The CIMD, absent and resolved branches are unchanged
+- **WHEN** a refused `/token` request names an `https://` client identifier, or supplies no `client_id`, or is refused after its client row resolved
+- **THEN** the record SHALL carry no `client_id_submitted`, and in the first case SHALL carry `cimd_host` and `cimd_ref` as before
 
 #### Scenario: An empty client_id is recorded as empty
-- **WHEN** a `/revoke` request carries `client_id=` with an empty value and the revocation is a no-op
+- **WHEN** a `/revoke` request carries `client_id=` with an empty value and reaches the no-op outcome
 - **THEN** the `oauth_revoke_noop` record SHALL carry `client_id_submitted` `empty/0`
 
 ### Requirement: A value that is not a submitted tag SHALL be dropped from a tag-only field
-Both the security-event emitter and the log formatter SHALL drop a `client_id_submitted` or `client_name_submitted` value that does not match `^(?:sha:[0-9a-f]{8}/(?:hex|b64url|text)/[0-9]{1,6}|empty/0)$`, and the record SHALL otherwise be emitted unchanged. The emitter SHALL apply the check before the log record is created, so that the raw value never becomes an attribute of the record. Under the test suite's strict mode the emitter SHALL raise its field error instead of dropping. A source check SHALL fail when any call site under `src/` passes either field a value that is neither a call to `submitted_tag` nor a field of the shared submitted-client helper's result.
+Both the security-event emitter and the log formatter SHALL drop a present `client_id_submitted` or `client_name_submitted` value whose whole string, before any truncation, does not match `^(?:tag:[0-9a-f]{8}/(?:hex|b64url|text)/[0-9]{1,6}|empty/0)$`, and the record SHALL otherwise be emitted unchanged; an absent value SHALL NOT be a violation. The emitter SHALL apply the check before the log record is created, so that the raw value never becomes an attribute of the record. Under strict mode the emitter SHALL raise its field error instead of dropping. A source check over both structured logging forms under `src/` — the emitter's keyword arguments and literal `extra` dictionaries on logger calls — SHALL fail when either field is given a value that is neither a call to `submitted_tag` nor an attribute of the shared submitted-client helper's result.
 
 #### Scenario: A call site that forgets the helper loses the field
-- **WHEN** a security event is emitted outside strict mode with `client_id_submitted` set to raw text
+- **WHEN** a security event is emitted with strict mode explicitly off and `client_id_submitted` set to raw text
 - **THEN** the record SHALL be emitted without a `client_id_submitted` field and no attribute of the log record SHALL hold the raw text
 
 #### Scenario: Strict mode raises
@@ -110,8 +118,12 @@ Both the security-event emitter and the log formatter SHALL drop a `client_id_su
 - **WHEN** a plain logger call passes `client_name_submitted` with raw text as an extra field
 - **THEN** the formatted line SHALL contain no `client_name_submitted` field
 
+#### Scenario: The source check covers a literal extra dictionary
+- **WHEN** a module under `src/` passes `client_name_submitted` with any expression other than an approved one inside a literal `extra` dictionary
+- **THEN** the source check SHALL fail and name the module and line
+
 ### Requirement: The route field SHALL be the template of the route the path matches, never the raw path
-Every security record's `route` field SHALL hold the path template of the first application route, in the application's registration order, whose path pattern matches the request path, with path parameters written as `{name}` and a mounted application written as its prefix followed by `/{path}`. It SHALL hold `{unrouted}` when no route matches or when no route table has been registered in the process, and SHALL be absent when the passed value is not a string. The templates SHALL be derived from the running application's own route table, registered once after every route is mounted, and SHALL NOT be maintained as a separate list. The emitter SHALL convert the value before the log record is created and the formatter SHALL convert any `route` value it renders, so that no call site has to change. No suppression subject or allowance key SHALL be derived from `route`.
+Every security record's `route` field SHALL hold the path template of the first effective application route, in registration order and including every route contributed by an included router with its prefix, whose path pattern matches the request path, with path parameters written as `{name}` and a mounted application written as its prefix followed by `/{path}`. A value that already equals a registered template or `{unrouted}` SHALL be kept unchanged, so that converting twice yields the same template. It SHALL hold `{unrouted}` when no route matches or when no route table has been registered in the process, and SHALL be absent when the passed value is not a string. The templates SHALL be derived from the running application's effective route enumeration after every route is mounted and SHALL NOT be maintained as a separate list. Neither registering the templates nor converting a value SHALL raise; an entry that cannot be used SHALL be skipped and counted, and a conversion error SHALL yield `{unrouted}`. The emitter SHALL convert the value before the log record is created and the formatter SHALL convert any `route` value it renders, so that no call site has to change. No suppression subject or allowance key SHALL be derived from `route`.
 
 #### Scenario: A path parameter is not logged
 - **WHEN** a non-admin's request to revoke API key 4 at `/admin/keys/4/revoke` is refused
@@ -129,12 +141,20 @@ Every security record's `route` field SHALL hold the path template of the first 
 - **WHEN** a `/token` request is refused
 - **THEN** every record that carries `route` for it SHALL carry `/token`
 
+#### Scenario: The real application is covered in both modes
+- **WHEN** the application is built with multi-user mode on and with it off and its templates are registered
+- **THEN** no entry SHALL be skipped, `/token`, `/transfer/upload` and `/admin/keys/4/revoke` SHALL map to `/token`, `/transfer/upload` and `/admin/keys/{key_id}/revoke`, and every registered template's example path SHALL map back to that template
+
+#### Scenario: A typed converter survives both conversions
+- **WHEN** a route `/things/{id:int}` is registered and a record is emitted with `route` `/things/42`
+- **THEN** both the record attribute and the rendered line SHALL carry `/things/{id}`
+
 #### Scenario: A new route needs no logging change
 - **WHEN** a route is added to any router included in the application
 - **THEN** its template SHALL appear in `route` without any change to the logging module
 
 ### Requirement: The application access log SHALL NOT carry any query component
-The filter on the uvicorn access logger SHALL remove everything from the first `?` of the request target of every access-log record, for every path and with no list of parameter names, and SHALL leave the record otherwise unchanged and never suppress it. It SHALL replace the filter that stripped the query only from the OIDC callback, and configuring logging more than once SHALL leave exactly one such filter installed.
+The query filter SHALL remove everything from the first `?` of the request target of every uvicorn HTTP access-log record and of every uvicorn WebSocket handshake record on the `uvicorn.error` logger, for every path and with no list of parameter names, and SHALL leave each record otherwise unchanged and never suppress it. It SHALL replace the filter that stripped the query only from the OIDC callback, and configuring logging more than once SHALL leave exactly one such filter on each of the two loggers.
 
 #### Scenario: An arbitrary target loses its query
 - **WHEN** uvicorn logs `GET /health?access_token=SECRET`
@@ -144,10 +164,25 @@ The filter on the uvicorn access logger SHALL remove everything from the first `
 - **WHEN** uvicorn logs the OIDC callback with `?code=SECRET&state=SECRET`, under each spelling the callback filter covered before
 - **THEN** the rendered access line SHALL NOT contain `SECRET`
 
+#### Scenario: A WebSocket handshake loses its query
+- **WHEN** uvicorn logs a refused WebSocket handshake to `/health?code=SECRET` with status 403, and an accepted one to `/x?code=SECRET`
+- **THEN** neither rendered line SHALL contain `SECRET`, and other `uvicorn.error` records SHALL be unchanged
+
+#### Scenario: An encoded question mark in the path is not a query
+- **WHEN** a request path contains a percent-encoded `?` and no query
+- **THEN** the logged target SHALL keep `%3F` and the rest of the path
+
 #### Scenario: A target without a query is untouched
 - **WHEN** uvicorn logs `POST /token`
 - **THEN** the rendered access line SHALL be byte-identical to the line produced without the filter
 
 #### Scenario: Reconfiguration installs one filter
 - **WHEN** logging is configured twice in one process
-- **THEN** the uvicorn access logger SHALL carry exactly one query filter and no OIDC-callback-only filter
+- **THEN** the `uvicorn.access` and `uvicorn.error` loggers SHALL each carry exactly one query filter and no OIDC-callback-only filter remains
+
+### Requirement: Dynamic client registration SHALL refuse strings that cannot be encoded as UTF-8 before any database statement
+The registration endpoint SHALL refuse a `client_name`, a redirect URI or a `scope` value that cannot be encoded as UTF-8 with the existing `invalid_client_metadata` 400 response and one `oauth_client_registration_refused` record, before any database statement is issued, so that no driver error can carry the submitted text into a log.
+
+#### Scenario: An unpaired surrogate in client_name
+- **WHEN** a registration body carries a `client_name` made of a 64-character hexadecimal canary followed by an unpaired surrogate
+- **THEN** the response SHALL be the `invalid_client_metadata` 400, no database statement SHALL be issued, and no log record or rendered line SHALL contain any 12-character substring of the canary
