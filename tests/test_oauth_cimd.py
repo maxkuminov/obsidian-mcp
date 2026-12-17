@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 
 import httpx
 import pytest
+
+from src.logging_setup import submitted_tag
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -1171,7 +1173,9 @@ def test_the_shared_submitted_fields_helper():
     assert cimd.submitted_fields("https://a.example/x?y") == cimd.SubmittedFields(
         None, "a.example", hashlib.sha256(b"https://a.example/x?y").hexdigest()[:16]
     )
-    assert cimd.submitted_fields("a3f1") == cimd.SubmittedFields("a3f1", None, None)
+    assert cimd.submitted_fields("a3f1") == cimd.SubmittedFields(
+        submitted_tag("a3f1"), None, None
+    )  # #456: a tag, never the text
     assert cimd.submitted_fields("a3f1", resolved=True) == cimd.SubmittedFields(None, None, None)
 
 

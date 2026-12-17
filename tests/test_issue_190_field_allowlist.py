@@ -69,9 +69,11 @@ def _payload(record):
 
 
 def test_an_unknown_field_is_dropped_and_the_rest_survives(captured):
-    security_events.emit(
-        "auth_failure", subject="ip:198.51.100.7", reason="invalid_key", vault_path="/x"
-    )
+    # Production behaviour, pinned so a strict environment cannot flip it.
+    with security_events.strict_fields(False):
+        security_events.emit(
+            "auth_failure", subject="ip:198.51.100.7", reason="invalid_key", vault_path="/x"
+        )
     payload = _payload(captured[0])
     assert "vault_path" not in payload
     assert payload["reason"] == "invalid_key"
@@ -80,9 +82,10 @@ def test_an_unknown_field_is_dropped_and_the_rest_survives(captured):
 
 def test_a_field_the_event_does_not_declare_is_dropped(captured):
     # `grant_id` is allow-listed, but `auth_failure` does not declare it.
-    security_events.emit(
-        "auth_failure", subject="-", reason="invalid_key", grant_id="g-1"
-    )
+    with security_events.strict_fields(False):
+        security_events.emit(
+            "auth_failure", subject="-", reason="invalid_key", grant_id="g-1"
+        )
     assert "grant_id" not in _payload(captured[0])
 
 
@@ -131,10 +134,16 @@ def test_a_none_value_is_absent_rather_than_null(captured):
 def test_strings_are_truncated_to_their_declared_bound():
     record = logging.LogRecord("probe", logging.WARNING, __file__, 1, "e", None, None)
     record.reason = "r" * 500
-    record.route = "/" + "p" * 500
     payload = _payload(record)
     assert len(payload["reason"]) == ALLOWED_FIELDS["reason"].max_len
-    assert len(payload["route"]) == ALLOWED_FIELDS["route"].max_len
+
+
+def test_an_overlong_route_renders_as_a_template_not_truncated_text():
+    """#456: `route` is a template of a registered route or `{unrouted}`, so a
+    long caller path never reaches the line, truncated or not."""
+    record = logging.LogRecord("probe", logging.WARNING, __file__, 1, "e", None, None)
+    record.route = "/" + "p" * 500
+    assert _payload(record)["route"] == "{unrouted}"
 
 
 def test_key_prefix_is_not_allow_listed():
@@ -337,18 +346,71 @@ def _is_emit_call(node: ast.Call) -> bool:
     return isinstance(func, ast.Name) and func.id == "emit"
 
 
+# ── Provenance of the tag-only fields (#456 D2) ─────────────────────────────
+#
+# `client_id_submitted` / `client_name_submitted` may hold only a
+# `submitted_tag()`. The runtime drops anything else, but a plain logger's
+# `extra=` is copied onto the `LogRecord` before any formatter runs, so a raw
+# value would still sit on the record's attributes. This check closes that at
+# the source, for both forms the sweep reads: the value must be a call to
+# `submitted_tag(...)`, or `<name>.client_id_submitted` where `<name>` is bound
+# in the module from `submitted_fields(...)` (the one helper, `src/oauth/cimd.py`).
+# Shape cannot prove provenance; the call site can.
+
+_TAG_HELPERS = {"submitted_tag"}
+_TAG_FIELD_SOURCES = {"submitted_fields", "submitted_for_log"}
+
+
+def _callee_name(node) -> str | None:
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _helper_bound_names(tree) -> set[str]:
+    bound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _callee_name(node.value) in _TAG_FIELD_SOURCES:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bound.add(target.id)
+    return bound
+
+
+def _tag_provenance_ok(value, bound: set[str]) -> bool:
+    if _callee_name(value) in _TAG_HELPERS:
+        return True
+    if _callee_name(value) in _TAG_FIELD_SOURCES:
+        return False
+    return (
+        isinstance(value, ast.Attribute)
+        and value.attr == "client_id_submitted"
+        and isinstance(value.value, ast.Name)
+        and value.value.id in bound
+    )
+
+
 def _sweep() -> list[str]:
+    from src.logging_setup import TAG_ONLY_FIELDS
+
     problems: list[str] = []
     for path in sorted(SRC.rglob("*.py")):
         if path in _SWEEP_EXEMPT:
             continue
         tree = ast.parse(path.read_text(), filename=str(path))
         rel = path.relative_to(ROOT)
+        bound = _helper_bound_names(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             event = None
             names: list[str] = []
+            values: dict[str, ast.AST] = {}
             if _is_logger_call(node):
                 extra = next(
                     (kw.value for kw in node.keywords if kw.arg == "extra"), None
@@ -361,7 +423,7 @@ def _sweep() -> list[str]:
                         "allow-list cannot police it"
                     )
                     continue
-                for key in extra.keys:
+                for key, value in zip(extra.keys, extra.values):
                     if not isinstance(key, ast.Constant) or not isinstance(
                         key.value, str
                     ):
@@ -370,6 +432,7 @@ def _sweep() -> list[str]:
                         )
                         continue
                     names.append(key.value)
+                    values[key.value] = value
                 first = node.args[0] if node.args else None
                 if isinstance(first, ast.Constant) and isinstance(first.value, str):
                     event = first.value
@@ -386,10 +449,18 @@ def _sweep() -> list[str]:
                     if keyword.arg in EMITTER_CONTROL:
                         continue
                     names.append(keyword.arg)
+                    values[keyword.arg] = keyword.value
             else:
                 continue
 
             for name in names:
+                if name in TAG_ONLY_FIELDS and not _tag_provenance_ok(
+                    values.get(name), bound
+                ):
+                    problems.append(
+                        f"{rel}:{node.lineno}: {name!r} is not a submitted_tag() "
+                        "or a field of submitted_fields()"
+                    )
                 if name in _KNOWN_GAPS.get(str(rel), ()):
                     continue
                 if name in FORMATTER_OWNED:
@@ -446,6 +517,43 @@ def test_the_sweep_rejects_a_formatter_owned_name(tmp_path, monkeypatch):
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
     problems = _sweep()
     assert len(problems) == 1 and "formatter-owned" in problems[0]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # The emitter's keyword form.
+        "security_events.emit('oauth_client_registered', client_name_submitted=name)\n",
+        # A literal `extra=` on a plain logger.
+        "logger.warning('e', extra={'client_id_submitted': form['client_id']})\n",
+        # The helper's result itself is not a field of it.
+        "security_events.emit('oauth_revoke_noop', client_id_submitted=submitted_fields(v))\n",
+    ],
+)
+def test_the_sweep_requires_tag_provenance_in_both_forms(tmp_path, monkeypatch, source):
+    """#456 D2: a tag-only field takes only `submitted_tag()` or the helper's
+    field, in the emitter's keywords and in a literal `extra=` alike."""
+    offender = tmp_path / "offender.py"
+    offender.write_text(source)
+    monkeypatch.setitem(globals(), "SRC", tmp_path)
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    problems = _sweep()
+    assert len(problems) == 1 and "submitted_tag()" in problems[0]
+
+
+def test_the_sweep_accepts_the_two_approved_forms(tmp_path, monkeypatch):
+    ok = tmp_path / "ok.py"
+    ok.write_text(
+        "security_events.emit('oauth_client_registered', "
+        "client_name_submitted=submitted_tag(name))\n"
+        "submitted = cimd.submitted_fields(value)\n"
+        "security_events.emit('oauth_revoke_noop', "
+        "client_id_submitted=submitted.client_id_submitted)\n"
+        "logger.warning('e', extra={'client_id_submitted': submitted_tag(v)})\n"
+    )
+    monkeypatch.setitem(globals(), "SRC", tmp_path)
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    assert _sweep() == []
 
 
 def test_the_sweep_checks_the_field_against_the_named_event(tmp_path, monkeypatch):
