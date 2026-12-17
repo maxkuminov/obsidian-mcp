@@ -95,7 +95,7 @@ The first `?` in the target is always the query separator: `get_path_with_query_
 
 ### D5. DCR strings must be UTF-8 before anything touches the database
 
-`register` already refuses a non-string or over-long `client_name` with `invalid_client_metadata`. A JSON body can still carry an unpaired surrogate (`"\ud800"`), which Python's `json` accepts and asyncpg's encoder rejects with a `DataError` whose message quotes the first 40 characters of the argument's `repr`; `hide_parameters=True` cannot remove text that is already in the driver's message, and the unhandled exception is logged with its traceback. D5 adds one check to the existing validation block: `client_name`, every redirect URI and `scope` must encode with `str.encode("utf-8")` (strict); otherwise the request gets the existing `invalid_client_metadata` 400 and `oauth_client_registration_refused` record, before any statement. This changes the response for this malformed input only (from an unhandled 500 to the documented 400). Task 1.6 greps for other JSON-body string writes of caller text (the CIMD document path stores parsed document fields) and applies the same check where one exists.
+`register` already refuses a non-string or over-long `client_name` with `invalid_client_metadata`. A JSON body can still carry an unpaired surrogate (`"\ud800"`), which Python's `json` accepts and asyncpg's encoder rejects with a `DataError` whose message quotes the first 40 characters of the argument's `repr`; `hide_parameters=True` cannot remove text that is already in the driver's message, and the unhandled exception is logged with its traceback. D5 adds two checks to the existing validation block, each using the refusal its field already uses: `client_name` must encode with `str.encode("utf-8")` (strict), else the existing `invalid_client_metadata` 400 and `oauth_client_registration_refused` reason `invalid_client_metadata`; every redirect URI likewise, else the existing `invalid_redirect_uri` 400 and reason `invalid_redirect_uri`. Both run before normalisation and before any statement. `scope` gets no new check: `_validate_scope` accepts only the closed set of known scope names, so a value with an unpaired surrogate is already refused with `invalid_scope` (400) before the database, and keeping that refusal leaves its response unchanged (round 2 noted that folding it into `invalid_client_metadata` would have changed an existing 400's error code). The response changes only for a malformed `client_name` or redirect URI, from a driver failure (or, for a redirect URI, whatever normalisation did with it) to the field's documented 400; no valid request's response changes. Task 1.6 greps for other JSON-body string writes of caller text (the CIMD document path stores parsed document fields) and applies the same check where one exists.
 
 ### What `username_submitted` would take (separate decision)
 
@@ -142,3 +142,11 @@ Both are real, confirmed by the reviewer, and outside the field policy this chan
 | M AST check misses literal `extra` dicts | Folded in: D2, both forms, provenance not shape |
 | m typed-converter idempotence | Folded in: D3 lookup returns a registered template unchanged |
 | m `%3F` description | Folded in: D4 corrected |
+
+## Review round 2 (Codex gpt-6.3-astra, PASS, 3 minors)
+
+| Finding | Disposition |
+| --- | --- |
+| m unknown-client scenario can resolve a client through a valid refresh token | Folded in: scenario restricted to a refusal made before any client identity resolves |
+| m `cimd_host` cannot always be derived | Folded in: `cimd_ref` required, `cimd_host` only when a canonical host is derivable |
+| m D5 would change `scope`'s existing `invalid_scope` 400 | Folded in: `scope` left on its existing pre-database refusal; each field keeps its own refusal; the proposal's response claim is limited to valid requests; task 3.3 pins the malformed-scope case |

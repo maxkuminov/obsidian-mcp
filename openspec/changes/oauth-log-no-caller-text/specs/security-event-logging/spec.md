@@ -31,7 +31,7 @@ The log formatter SHALL emit only a fixed set of field names declared in one mod
 
 #### Scenario: An unresolved identifier is still recorded, in a submitted field
 
-- **WHEN** a login names a user that does not exist and a token request names a client that does not exist
+- **WHEN** a login names a user that does not exist and a token request is refused before any client identity resolves, naming a client that does not exist
 - **THEN** each record SHALL carry the submitted identifier in the correspondingly suffixed field — the login's username verbatim within its bound, and the token request's client identifier, when it does not begin with `https://`, only as its `submitted_tag` — and the unsuffixed field SHALL be absent from that record
 
 #### Scenario: The same field name is resolved on the success path
@@ -97,7 +97,7 @@ The `client_id_submitted` and `client_name_submitted` fields SHALL carry only th
 
 #### Scenario: The CIMD, absent and resolved branches are unchanged
 - **WHEN** a refused `/token` request names an `https://` client identifier, or supplies no `client_id`, or is refused after its client row resolved
-- **THEN** the record SHALL carry no `client_id_submitted`, and in the first case SHALL carry `cimd_host` and `cimd_ref` as before
+- **THEN** the record SHALL carry no `client_id_submitted`, and in the first case SHALL carry `cimd_ref`, and `cimd_host` whenever a canonical host can be derived from the identifier, as before
 
 #### Scenario: An empty client_id is recorded as empty
 - **WHEN** a `/revoke` request carries `client_id=` with an empty value and reaches the no-op outcome
@@ -181,8 +181,16 @@ The query filter SHALL remove everything from the first `?` of the request targe
 - **THEN** the `uvicorn.access` and `uvicorn.error` loggers SHALL each carry exactly one query filter and no OIDC-callback-only filter remains
 
 ### Requirement: Dynamic client registration SHALL refuse strings that cannot be encoded as UTF-8 before any database statement
-The registration endpoint SHALL refuse a `client_name`, a redirect URI or a `scope` value that cannot be encoded as UTF-8 with the existing `invalid_client_metadata` 400 response and one `oauth_client_registration_refused` record, before any database statement is issued, so that no driver error can carry the submitted text into a log.
+The registration endpoint SHALL refuse a `client_name` that cannot be encoded as UTF-8 with the existing `invalid_client_metadata` 400 response, and a redirect URI that cannot be encoded as UTF-8 with the existing `invalid_redirect_uri` 400 response, each with one `oauth_client_registration_refused` record carrying the matching reason, before any database statement is issued, so that no driver error can carry the submitted text into a log. A `scope` that cannot be encoded as UTF-8 SHALL keep its existing `invalid_scope` 400 refusal, issued before any database statement.
 
 #### Scenario: An unpaired surrogate in client_name
 - **WHEN** a registration body carries a `client_name` made of a 64-character hexadecimal canary followed by an unpaired surrogate
 - **THEN** the response SHALL be the `invalid_client_metadata` 400, no database statement SHALL be issued, and no log record or rendered line SHALL contain any 12-character substring of the canary
+
+#### Scenario: An unpaired surrogate in a redirect URI
+- **WHEN** a registration body carries a redirect URI containing an unpaired surrogate
+- **THEN** the response SHALL be the `invalid_redirect_uri` 400 and no database statement SHALL be issued
+
+#### Scenario: An unpaired surrogate in scope keeps its existing refusal
+- **WHEN** an otherwise valid registration body carries `scope` `read` followed by an unpaired surrogate
+- **THEN** the response SHALL be the existing `invalid_scope` 400 and no database statement SHALL be issued
