@@ -120,6 +120,10 @@ claim that "the suite passes" is a claim about the offline subset unless
 `make test-integration` ran, which stands up the throwaway container and sets
 the URL. It shares `SCHEMA_TEST_CONTAINER` / `SCHEMA_TEST_PORT` with
 `test-schema`, so do not run the two concurrently.
+`tests/integration/test_transfer_pg.py` is the exception: it is a mandatory
+security gate that errors rather than skips without a database; set
+`OMCP_ALLOW_SKIP_TRANSFER_INTEGRATION=1` to opt out of it on a local offline
+run.
 
 **`alembic check` must be clean** — "No new upgrade operations detected." Run
 it after any migration and after any deploy that ran one (`make db-check`, or
