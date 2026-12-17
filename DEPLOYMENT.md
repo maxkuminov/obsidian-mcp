@@ -2285,7 +2285,9 @@ changes. The full guide, including a click-by-click Keycloak walkthrough, is
    MCP client's consent round trip through SSO.
 6. **Access logs:** suppress query strings on `/admin/auth/oidc/callback` in
    the reverse proxy or ingress logs and in tracing. The query carries the
-   authorization code.
+   authorization code. Dropping query strings from the proxy's access log
+   altogether is better still. The server already strips the query from every
+   target in its own Uvicorn access log.
 
 If an external login gate (forward auth, basic auth) protects the panel today,
 keep it until SSO works end to end, then remove it. Do not remove a gate by

@@ -262,6 +262,21 @@ update it in the same change.** What stays here is the short list:
   override) — it rewrites the client address *before* the app's middleware
   runs, so a narrowed setting could not undo it. Do not re-enable it or set
   `FORWARDED_ALLOW_IPS`.
+- **No caller text in OAuth security records or uvicorn targets** (#456).
+  `client_id_submitted` / `client_name_submitted` hold only
+  `logging_setup.submitted_tag()` (`tag:<8 hex HMAC-SHA256 under a
+  SECRET_KEY-derived key>/<hex|b64url|text>/<len>`, `empty/0`); `emit` and the
+  formatter drop anything else (strict raises), and the field-allowlist AST
+  sweep checks provenance in both `emit` keywords and literal `extra=`. Keyed
+  so a log reader cannot test a password guess; a `SECRET_KEY` rotation breaks
+  tag correlation (`python -m scripts.log_tag` computes one). `route` is the
+  template of the effective route matched (`register_route_templates`, from
+  FastAPI's `iter_route_contexts`, never a hand list) or `{unrouted}`.
+  `AccessLogQueryFilter` cuts every uvicorn access and WebSocket-handshake
+  target at its first `?`; the raw path stays (no route carries a secret in a
+  path). DCR refuses a non-UTF-8 `client_name` / redirect URI before the
+  database. `username_submitted` stays verbatim (64) pending a decision. See
+  [security event logging](docs/architecture/security-event-logging.md).
 - **The panel login has a per-account failed-login budget** (10 / 15 min,
   `PANEL_LOGIN_FAILURE_*`), additive to the 5/min address limit. It is an
   exact in-process map keyed by `users.id`, consulted *before*
