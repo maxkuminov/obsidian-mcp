@@ -9,6 +9,18 @@
       "description": "mcp 2.x is a migration (issue #365), not a routine bump; 1.x is security-fixes-only since 2.0.0 (2026-07-28).",
       "matchPackageNames": ["mcp"],
       "allowedVersions": "<2"
+    },
+    {
+      "description": "Base image: mcp does not classify Python 3.15 yet, so cap below it; the 3.12 -> 3.14 step is its own gated PR (#347), never part of the non-major batch.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["python"],
+      "allowedVersions": "<3.15",
+      "groupName": "python base image"
+    },
+    {
+      "description": "SQLAlchemy 2.0 -> 2.1 changes defaults (#347); it gets its own PR instead of riding in the non-major batch.",
+      "matchPackageNames": ["sqlalchemy"],
+      "groupName": "sqlalchemy"
     }
   ]
 }
