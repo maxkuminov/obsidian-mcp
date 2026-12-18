@@ -321,7 +321,7 @@ def test_a_registered_client_name_is_tagged(monkeypatch, captured):
             {
                 "client_name": "ok",
                 "redirect_uris": ["https://c.example/cb"],
-                "scope": "read\ud800",
+                "scope": "read " + CANARY + "\ud800",
             },
             "invalid_scope",
             "invalid_scope",
@@ -331,13 +331,26 @@ def test_a_registered_client_name_is_tagged(monkeypatch, captured):
 def test_a_non_utf8_registration_is_refused_before_the_database(
     monkeypatch, captured, payload, error, reason
 ):
-    response = _register(monkeypatch, payload)
+    from src.services import error_log
+
+    # The health page's ring buffer, and `uvicorn.error` (which does not
+    # propagate to the root under uvicorn's own configuration).
+    error_log.reset()
+    error_log.attach()
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    uvicorn_error.addHandler(captured)
+    try:
+        response = _register(monkeypatch, payload)
+    finally:
+        uvicorn_error.removeHandler(captured)
+        error_log.detach()
     assert response.status_code == 400
     assert json.loads(response.body)["error"] == error
     assert _NoStatementSession.statements == 0
     (record,) = captured.named("oauth_client_registration_refused")
     assert record.reason == reason
     assert not _leaks(captured.everything())
+    assert not _leaks(json.dumps(error_log.recent_errors(), ensure_ascii=False, default=str))
 
 
 def test_a_cimd_document_with_a_lone_surrogate_is_refused():
