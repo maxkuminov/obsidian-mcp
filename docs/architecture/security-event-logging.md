@@ -137,7 +137,10 @@ that did not. So the name carries the role:
     onto the record before any formatter runs, so the AST sweep
     (`test_issue_190_field_allowlist.py`) also checks provenance in both
     forms: the value must be a `submitted_tag(...)` call or a field of
-    `cimd.submitted_fields(...)`.
+    `cimd.submitted_fields(...)` bound once in the call's own scope (an
+    ambiguous or reassigned name fails). It recognises a logger by the log
+    method plus `extra=`, whatever the receiver is called, and `emit` through
+    any import alias.
   * **The tag is keyed**, under `HMAC-SHA256(SECRET_KEY,
     "omcp-log-submitted-tag-v1")`. An unkeyed digest would hand every reader
     of the shared sink an offline check — prefix, exact length and class — to

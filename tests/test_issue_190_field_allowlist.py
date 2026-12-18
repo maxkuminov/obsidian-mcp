@@ -329,21 +329,71 @@ _KNOWN_GAPS: dict[str, set[str]] = {}
 
 
 def _is_logger_call(node: ast.Call) -> bool:
-    func = node.func
-    if not isinstance(func, ast.Attribute) or func.attr not in _LOG_METHODS:
-        return False
-    base = func.value
-    name = base.id if isinstance(base, ast.Name) else getattr(base, "attr", "")
-    return "log" in name.lower()
+    """Any `<anything>.<log method>(…, extra=…)`, or a bare `warning(…, extra=…)`
+    from `from logging import warning`.
 
-
-def _is_emit_call(node: ast.Call) -> bool:
+    Recognised by the method and the `extra=` keyword, not by the receiver's
+    name: `audit = logging.getLogger("audit")` is as much a logger as `log`
+    (#456 implementation review). Without `extra=` there is nothing to police.
+    """
     func = node.func
     if isinstance(func, ast.Attribute):
-        return func.attr == "emit" and isinstance(func.value, ast.Name) and (
-            func.value.id == "security_events"
-        )
-    return isinstance(func, ast.Name) and func.id == "emit"
+        method = func.attr
+    elif isinstance(func, ast.Name):
+        method = func.id
+    else:
+        return False
+    return method in _LOG_METHODS and any(kw.arg == "extra" for kw in node.keywords)
+
+
+def _emit_aliases(tree) -> tuple[set[str], set[str]]:
+    """Names under which this module can reach `security_events` and `emit`:
+    the plain names, every `import … as …` of either, and a module-level or
+    local `name = <a reference to emit>`."""
+    modules = {"security_events"}
+    functions = {"emit"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.endswith("security_events") and alias.asname:
+                    modules.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "security_events":
+                    modules.add(alias.asname or alias.name)
+                elif alias.name == "emit" and (node.module or "").endswith(
+                    "security_events"
+                ):
+                    functions.add(alias.asname or alias.name)
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign) or not _refers_to_emit(
+                node.value, modules, functions
+            ):
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id not in functions:
+                    functions.add(target.id)
+                    changed = True
+    return modules, functions
+
+
+def _refers_to_emit(node, modules: set[str], functions: set[str]) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id in functions
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "emit"
+        and isinstance(node.value, ast.Name)
+        and node.value.id in modules
+    )
+
+
+def _is_emit_call(node: ast.Call, aliases=({"security_events"}, {"emit"})) -> bool:
+    modules, functions = aliases
+    return _refers_to_emit(node.func, modules, functions)
 
 
 # ── Provenance of the tag-only fields (#456 D2) ─────────────────────────────
@@ -353,12 +403,19 @@ def _is_emit_call(node: ast.Call) -> bool:
 # `extra=` is copied onto the `LogRecord` before any formatter runs, so a raw
 # value would still sit on the record's attributes. This check closes that at
 # the source, for both forms the sweep reads: the value must be a call to
-# `submitted_tag(...)`, or `<name>.client_id_submitted` where `<name>` is bound
-# in the module from `submitted_fields(...)` (the one helper, `src/oauth/cimd.py`).
+# `submitted_tag(...)`, `submitted_fields(...).client_id_submitted`, or
+# `<name>.client_id_submitted` where `<name>` is bound **in the call's own
+# scope**, exactly once, by `<name> = submitted_fields(...)` (the one helper,
+# `src/oauth/cimd.py`). A name bound any other way in that scope as well (a
+# parameter, a second assignment, a loop variable…) is ambiguous and fails.
+# Loggers are recognised by the method plus `extra=`, whatever the receiver
+# is called, and `emit` through any import alias (#456 implementation review).
 # Shape cannot prove provenance; the call site can.
 
 _TAG_HELPERS = {"submitted_tag"}
-_TAG_FIELD_SOURCES = {"submitted_fields", "submitted_for_log"}
+_TAG_FIELD_SOURCES = {"submitted_fields"}
+_SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+_SUBMITTED_ATTRS = {"client_id_submitted"}
 
 
 def _callee_name(node) -> str | None:
@@ -372,27 +429,124 @@ def _callee_name(node) -> str | None:
     return None
 
 
-def _helper_bound_names(tree) -> set[str]:
-    bound: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and _callee_name(node.value) in _TAG_FIELD_SOURCES:
+def _scope_children(node):
+    """Child nodes evaluated in `node`'s own scope (nested scopes excluded,
+    but their decorators, defaults and annotations included)."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield from child.decorator_list
+            if not isinstance(child, ast.ClassDef):
+                yield from child.args.defaults
+                yield from (d for d in child.args.kw_defaults if d is not None)
+            continue
+        if isinstance(child, ast.Lambda):
+            yield from child.args.defaults
+            continue
+        yield child
+
+
+def _walk_scope(scope):
+    stack = list(_scope_children(scope))
+    while stack:
+        node = stack.pop()
+        yield node
+        # A comprehension is walked as part of this scope, deliberately: a
+        # call inside one belongs to the enclosing function, and its loop
+        # variables count as (ambiguous) bindings here, which only ever
+        # makes the check stricter.
+        stack.extend(_scope_children(node))
+
+
+def _bindings(scope) -> dict[str, list[str]]:
+    """Every name bound in `scope`, each with one kind per binding:
+    `helper` (`name = submitted_fields(...)`, a single plain target) or
+    `other` (anything else: another assignment, a parameter, a loop, `with`,
+    `except`, an import, `:=`, `del`, `global`/`nonlocal`, a nested def)."""
+    found: dict[str, list[str]] = {}
+
+    def bind(name, kind):
+        found.setdefault(name, []).append(kind)
+
+    if not isinstance(scope, (ast.Module, ast.ClassDef)):
+        args = scope.args
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+            if arg is not None:
+                bind(arg.arg, "other")
+    for child in ast.iter_child_nodes(scope):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bind(child.name, "other")
+    for node in _walk_scope(scope):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bind(node.name, "other")
+        elif isinstance(node, ast.Assign):
+            helper = (
+                len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and _callee_name(node.value) in _TAG_FIELD_SOURCES
+            )
+            if helper:
+                bind(node.targets[0].id, "helper")
+                continue
             for target in node.targets:
-                if isinstance(target, ast.Name):
-                    bound.add(target.id)
-    return bound
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        bind(name.id, "other")
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for name in node.names:
+                bind(name, "other")
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bind((alias.asname or alias.name).split(".")[0], "other")
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bind(node.name, "other")
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            bind(node.name, "other")
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bind(node.rest, "other")
+    # Every `Name` in Store/Del context outside a plain Assign target.
+    assign_targets = {
+        id(n)
+        for node in _walk_scope(scope)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        for n in ast.walk(target)
+    }
+    for node in _walk_scope(scope):
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and id(node) not in assign_targets
+        ):
+            bind(node.id, "other")
+    return found
 
 
-def _tag_provenance_ok(value, bound: set[str]) -> bool:
+def _helper_names(scope) -> set[str]:
+    """Names bound in `scope` exactly once, by `name = submitted_fields(...)`.
+    A name also bound any other way in the same scope is ambiguous and does
+    not count."""
+    return {name for name, kinds in _bindings(scope).items() if kinds == ["helper"]}
+
+
+def _scope_of(tree) -> dict[int, ast.AST]:
+    """`id(call)` → its innermost enclosing scope."""
+    owner: dict[int, ast.AST] = {}
+    for scope in ast.walk(tree):
+        if isinstance(scope, _SCOPES):
+            for node in _walk_scope(scope):
+                owner[id(node)] = scope
+    return owner
+
+
+def _tag_provenance_ok(value, helpers: set[str]) -> bool:
     if _callee_name(value) in _TAG_HELPERS:
         return True
-    if _callee_name(value) in _TAG_FIELD_SOURCES:
+    if not (isinstance(value, ast.Attribute) and value.attr in _SUBMITTED_ATTRS):
         return False
-    return (
-        isinstance(value, ast.Attribute)
-        and value.attr == "client_id_submitted"
-        and isinstance(value.value, ast.Name)
-        and value.value.id in bound
-    )
+    base = value.value
+    if _callee_name(base) in _TAG_FIELD_SOURCES:
+        return True
+    return isinstance(base, ast.Name) and base.id in helpers
 
 
 def _sweep() -> list[str]:
@@ -404,7 +558,9 @@ def _sweep() -> list[str]:
             continue
         tree = ast.parse(path.read_text(), filename=str(path))
         rel = path.relative_to(ROOT)
-        bound = _helper_bound_names(tree)
+        aliases = _emit_aliases(tree)
+        owner = _scope_of(tree)
+        helpers_by_scope: dict[int, set[str]] = {}
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -436,7 +592,7 @@ def _sweep() -> list[str]:
                 first = node.args[0] if node.args else None
                 if isinstance(first, ast.Constant) and isinstance(first.value, str):
                     event = first.value
-            elif _is_emit_call(node):
+            elif _is_emit_call(node, aliases):
                 first = node.args[0] if node.args else None
                 if isinstance(first, ast.Constant) and isinstance(first.value, str):
                     event = first.value
@@ -454,12 +610,15 @@ def _sweep() -> list[str]:
                 continue
 
             for name in names:
+                scope = owner.get(id(node), tree)
+                if id(scope) not in helpers_by_scope:
+                    helpers_by_scope[id(scope)] = _helper_names(scope)
                 if name in TAG_ONLY_FIELDS and not _tag_provenance_ok(
-                    values.get(name), bound
+                    values.get(name), helpers_by_scope[id(scope)]
                 ):
                     problems.append(
                         f"{rel}:{node.lineno}: {name!r} is not a submitted_tag() "
-                        "or a field of submitted_fields()"
+                        "or a field of submitted_fields() bound once in the same scope"
                     )
                 if name in _KNOWN_GAPS.get(str(rel), ()):
                     continue
@@ -539,6 +698,78 @@ def test_the_sweep_requires_tag_provenance_in_both_forms(tmp_path, monkeypatch, 
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
     problems = _sweep()
     assert len(problems) == 1 and "submitted_tag()" in problems[0]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # A same-named binding in another function does not vouch for this one.
+        "def good(v):\n"
+        "    submitted = cimd.submitted_fields(v)\n"
+        "def bad(submitted):\n"
+        "    logger.warning('e', extra={'client_id_submitted': "
+        "submitted.client_id_submitted})\n",
+        # A logger whose name says nothing about logging.
+        "import logging\n"
+        "audit = logging.getLogger('audit')\n"
+        "audit.warning('e', extra={'client_id_submitted': raw})\n",
+        # An aliased security_events module.
+        "from src.services import security_events as events\n"
+        "events.emit('oauth_token_refused', client_id_submitted=raw)\n",
+        # An aliased emit function.
+        "from src.services.security_events import emit as say\n"
+        "say('oauth_token_refused', client_id_submitted=raw)\n",
+        # A logger reached through a call.
+        "logging.getLogger(__name__).error('e', extra={'client_id_submitted': raw})\n",
+        # The helper binding is reassigned in the same scope.
+        "def f(v, raw):\n"
+        "    submitted = cimd.submitted_fields(v)\n"
+        "    submitted = raw\n"
+        "    security_events.emit('oauth_revoke_noop', "
+        "client_id_submitted=submitted.client_id_submitted)\n",
+        # The helper name is also a loop variable in the same scope.
+        "def f(v, rows):\n"
+        "    submitted = cimd.submitted_fields(v)\n"
+        "    for submitted in rows:\n"
+        "        security_events.emit('oauth_revoke_noop', "
+        "client_id_submitted=submitted.client_id_submitted)\n",
+        # A module-level binding does not vouch for a function's parameter.
+        "submitted = cimd.submitted_fields(v)\n"
+        "def f(submitted):\n"
+        "    security_events.emit('oauth_revoke_noop', "
+        "client_id_submitted=submitted.client_id_submitted)\n",
+    ],
+    ids=[
+        "other-function", "unnamed-logger", "module-alias", "emit-alias",
+        "getLogger-call", "reassigned", "loop-variable", "parameter-shadow",
+    ],
+)
+def test_the_sweep_is_not_fooled_by_scope_or_aliases(tmp_path, monkeypatch, source):
+    """#456 implementation review: the three bypasses Codex reproduced, and
+    their close relatives."""
+    offender = tmp_path / "offender.py"
+    offender.write_text(source)
+    monkeypatch.setitem(globals(), "SRC", tmp_path)
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    problems = _sweep()
+    assert any("submitted_tag()" in p for p in problems), problems
+
+
+def test_the_sweep_accepts_a_scoped_binding_and_aliases(tmp_path, monkeypatch):
+    ok = tmp_path / "ok.py"
+    ok.write_text(
+        "from src.services import security_events as events\n"
+        "def f(v):\n"
+        "    submitted = cimd.submitted_fields(v, resolved=False)\n"
+        "    events.emit('oauth_revoke_noop', "
+        "client_id_submitted=submitted.client_id_submitted)\n"
+        "def g(v):\n"
+        "    events.emit('oauth_revoke_noop', "
+        "client_id_submitted=cimd.submitted_fields(v).client_id_submitted)\n"
+    )
+    monkeypatch.setitem(globals(), "SRC", tmp_path)
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    assert _sweep() == []
 
 
 def test_the_sweep_accepts_the_two_approved_forms(tmp_path, monkeypatch):

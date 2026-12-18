@@ -158,12 +158,6 @@ def ref_for_log(value) -> str | None:
     return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def submitted_for_log(value):
-    """What may go in `client_id_submitted`: never an https client_id (D12),
-    and never the caller's text — only its `submitted_tag()` (#456)."""
-    return None if is_cimd_client_id(value) else submitted_tag(value)
-
-
 class SubmittedFields(NamedTuple):
     client_id_submitted: object
     cimd_host: str | None
