@@ -301,8 +301,10 @@ to sign in never becomes an admin.
 
 **Logging.** Suppress query strings on `/admin/auth/oidc/callback` in your
 reverse proxy's or ingress's access logs and in any tracing: the query carries
-the authorization code and state. The server filters that line from its own
-Uvicorn access log, and its security events carry no subject, email, group,
+the authorization code and state. Better, drop query strings from the proxy's
+access log altogether: callers paste credentials into URLs. The server strips
+the query from every target in its own Uvicorn access log (and from WebSocket
+handshake lines), and its security events carry no subject, email, group,
 code, token or provider error text. Do not enable HTTP debug logging while
 SSO is configured.
 

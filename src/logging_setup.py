@@ -58,7 +58,9 @@ stays.
 logging a raw `omcp_` prefix of a presented token, and a dropped field is a
 safer failure than a shipped credential. Nothing free-text is allow-listed
 except `reason`, which is a closed vocabulary per event. There is no field a
-path, a query string or a request body could ride in.
+path, a query string or a request body could ride in: `route` is the template
+of the route the path matched (#456), and the two client `_submitted` fields
+hold only a keyed `submitted_tag` (#456).
 
 Messages and tracebacks are governed by a different rule (they may carry
 operational context such as a vault-relative path, and must not carry credential
@@ -67,12 +69,15 @@ material) — see `docs/architecture/security-event-logging.md`.
 from __future__ import annotations
 
 import datetime
+import functools
+import hashlib
+import hmac
 import json
 import logging
+import re
 import sys
 import traceback
 from dataclasses import dataclass
-from urllib.parse import unquote
 
 # ── Bounds ──────────────────────────────────────────────────────────────────
 
@@ -149,16 +154,17 @@ ALLOWED_FIELDS: dict[str, _FieldSpec] = {
     "key_id": _S(int),
     "oauth_token_id": _S(int),
     "client_id": _S(str, 64),
-    "client_id_submitted": _S(str, 64),
-    # 64, like the other two `_submitted` names. These three are the only
-    # caller-authored text in the whole allow-list, and the bound is the
-    # accepted limitation written down: a caller who pastes a live credential
-    # into a username, a client id or a client name has that much of it
-    # logged. Operators need to see what was *tried* — a refusal record that
-    # withheld the attempted username would not answer the one question a
-    # credential-stuffing burst raises — so the field stays and the bound is
-    # the mitigation, not the removal.
-    "client_name_submitted": _S(str, 64),
+    # The two client `_submitted` names never hold caller text (#456). They
+    # used to carry the caller's client id / DCR client name verbatim up to 64
+    # characters — the full length of every token this server issues. They
+    # now hold only a `submitted_tag()` (`tag:<8 hex>/<class>/<len>`, keyed),
+    # and both this formatter and `security_events.emit` DROP any value not
+    # shaped like one, so a call site that forgets the helper loses the field
+    # instead of shipping the text. `username_submitted` (above) is the one
+    # caller-authored text left in the allow-list, by decision: its 64-char
+    # bound is the accepted limitation written down.
+    "client_id_submitted": _S(str, 32),
+    "client_name_submitted": _S(str, 32),
     "grant_id": _S(str, 64),
     "scope": _S(str, 64),
     "token_tag": _S(str, 16),
@@ -192,6 +198,163 @@ ALLOWED_FIELDS: dict[str, _FieldSpec] = {
 _DROP = object()
 
 
+# ── The submitted tag (#456) ────────────────────────────────────────────────
+
+#: Fields that may carry only a `submitted_tag()` of caller-supplied text.
+TAG_ONLY_FIELDS: frozenset[str] = frozenset(
+    {"client_id_submitted", "client_name_submitted"}
+)
+TAG_RE = re.compile(r"(?:tag:[0-9a-f]{8}/(?:hex|b64url|text)/[0-9]{1,6}|empty/0)")
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
+_TAG_KEY_LABEL = b"omcp-log-submitted-tag-v1"
+_TAG_MAX_LEN = 999999
+
+
+@functools.lru_cache(maxsize=4)
+def _derive_tag_key(secret: str) -> bytes:
+    return hmac.new(secret.encode("utf-8", "surrogatepass"), _TAG_KEY_LABEL, hashlib.sha256).digest()
+
+
+def _tag_key() -> bytes | None:
+    """The tag key, derived from `SECRET_KEY` under its own label, or None."""
+    try:
+        from src.config import settings
+
+        secret = settings.secret_key
+    except Exception:  # noqa: BLE001 - a logging helper may not raise
+        return None
+    if not isinstance(secret, str) or not secret.strip():
+        return None
+    return _derive_tag_key(secret)
+
+
+def is_submitted_tag(value: object) -> bool:
+    """True when the **whole** string is shaped like a `submitted_tag()`."""
+    return isinstance(value, str) and TAG_RE.fullmatch(value) is not None
+
+
+def submitted_tag(value) -> str | None:
+    """A keyed, bounded stand-in for caller text that did not resolve (#456).
+
+    `tag:` + the first 8 hex of HMAC-SHA256 under a `SECRET_KEY`-derived key
+    (the same value yields the same tag, so repeats correlate; a log reader
+    without the key cannot test a guess against it offline — a password
+    pasted into a client id is guessable, a random token is not; one who can
+    also send requests can still compare the tag of a submitted guess, #456
+    L8), then the character class
+    and the length, so an operator still sees "somebody sent a 64-hex value as
+    a client_id". Never the text itself. `empty/0` for the empty string;
+    `None` (field absent) for a non-string or when no key is available. Never
+    raises.
+    """
+    return _tag(value, _tag_key)
+
+
+def submitted_tag_for_secret(value, secret: str) -> str | None:
+    """`submitted_tag` under an explicit `SECRET_KEY` (the operator helper,
+    `scripts/log_tag.py`, which must not need the server's full settings)."""
+    return _tag(value, lambda: _derive_tag_key(secret) if secret.strip() else None)
+
+
+def _tag(value, key_source) -> str | None:
+    try:
+        if not isinstance(value, str):
+            return None
+        if value == "":
+            return "empty/0"
+        key = key_source()
+        if key is None:
+            return None
+        if _HEX_RE.fullmatch(value):
+            kind = "hex"
+        elif _B64URL_RE.fullmatch(value):
+            kind = "b64url"
+        else:
+            kind = "text"
+        digest = hmac.new(
+            key, value.encode("utf-8", "surrogatepass"), hashlib.sha256
+        ).hexdigest()[:8]
+        return f"tag:{digest}/{kind}/{min(len(value), _TAG_MAX_LEN)}"
+    except Exception:  # noqa: BLE001 - a logging helper may not raise
+        return None
+
+
+# ── The route template (#456) ───────────────────────────────────────────────
+#
+# `route` is the request path, i.e. caller text, so it is rendered as the
+# template of the route the path matched (`/admin/keys/{key_id}/revoke`,
+# `/mcp/{path}`), or `{unrouted}`. The table is the running application's own
+# effective route list (FastAPI's `iter_route_contexts`: included routers with
+# their prefixes, and mounts), registered from `src/main.py` — never a
+# hand-kept list, so a new route needs no change here.
+
+UNROUTED = "{unrouted}"
+_route_table: tuple[tuple[re.Pattern, str], ...] = ()
+_route_templates: frozenset[str] = frozenset()
+
+
+def register_route_templates(app) -> int:
+    """Replace the route table from `app`'s effective routes. Never raises.
+
+    Returns the number of entries skipped as unusable (logged once at INFO).
+    On an unexpected error the previous table stays in place.
+    """
+    global _route_table, _route_templates
+    try:
+        from fastapi.routing import iter_route_contexts
+        from starlette.routing import compile_path
+
+        table: list[tuple[re.Pattern, str]] = []
+        skipped = 0
+        for context in iter_route_contexts(app.routes):
+            try:
+                template = context.path_format
+                if not isinstance(template, str) or not template.startswith("/"):
+                    skipped += 1
+                    continue
+                pattern = getattr(context, "path_regex", None)
+                if not isinstance(pattern, re.Pattern):
+                    path = context.path
+                    if not isinstance(path, str):
+                        skipped += 1
+                        continue
+                    pattern = compile_path(path)[0]
+                table.append((pattern, template))
+            except Exception:  # noqa: BLE001 - one bad entry is skipped
+                skipped += 1
+        _route_table = tuple(table)
+        _route_templates = frozenset(template for _, template in table)
+        if skipped:
+            logging.getLogger(__name__).info(
+                "route templates: %d registered, %d skipped", len(table), skipped
+            )
+        return skipped
+    except Exception:  # noqa: BLE001 - registration may not fail a process
+        return -1
+
+
+def route_for_log(path) -> str | None:
+    """The template `path` matched, `{unrouted}`, or None for a non-string.
+
+    A value that already is a registered template (or `{unrouted}`) is kept,
+    so converting twice — once in `emit`, once in the formatter — is
+    idempotent even for a typed converter (`/x/{id:int}` → `/x/{id}`, which
+    its own pattern no longer matches). Never raises.
+    """
+    if not isinstance(path, str):
+        return None
+    try:
+        if path == UNROUTED or path in _route_templates:
+            return path
+        for pattern, template in _route_table:
+            if pattern.match(path):
+                return template
+    except Exception:  # noqa: BLE001 - a logging helper may not raise
+        pass
+    return UNROUTED
+
+
 def coerce_field(name: str, value: object) -> object:
     """The declared value for `name`, or `_DROP`.
 
@@ -211,6 +374,11 @@ def coerce_field(name: str, value: object) -> object:
     if spec.kind is str:
         if not isinstance(value, str):
             return _DROP
+        # Checked on the whole string, before truncation (#456).
+        if name in TAG_ONLY_FIELDS and not is_submitted_tag(value):
+            return _DROP
+        if name == "route":
+            value = route_for_log(value)
         return value[: spec.max_len] if spec.max_len is not None else value
     return _DROP  # pragma: no cover - no other kind is declared
 
@@ -372,14 +540,77 @@ def installed_stream_handler() -> logging.Handler | None:
     return None
 
 
-class OIDCCallbackAccessFilter(logging.Filter):
-    """Uvicorn's access logger must never persist provider callback credentials."""
+#: uvicorn 0.52's WebSocket handshake lines on `uvicorn.error` — accepted,
+#: 403 and other status — all start with this format prefix (#456).
+_WS_HANDSHAKE_PREFIX = '%s - "WebSocket %s"'
+
+#: The `websockets` library's DEBUG handshake lines. uvicorn hands both of its
+#: `websockets` implementations the `uvicorn.error` logger, so they arrive
+#: there: the request line (sansio `'< %s %s %s'` = method, target, protocol;
+#: legacy `'< GET %s HTTP/1.1'` = target) and one line per request and
+#: response header (`'< %s: %s'`, `'> %s: %s'`) — Authorization, Cookie and
+#: Set-Cookie included.
+_WS_REQUEST_LINE_SANSIO = "< %s %s %s"
+_WS_REQUEST_LINE_LEGACY = "< GET %s HTTP/1.1"
+_WS_HEADER_LINES = frozenset({"< %s: %s", "> %s: %s"})
+
+
+def _strip_query(target):
+    return target.split("?", 1)[0] if isinstance(target, str) and "?" in target else target
+
+
+class AccessLogQueryFilter(logging.Filter):
+    """No uvicorn request-target line carries a query string, for any target,
+    and no WebSocket handshake header line is emitted at all.
+
+    Replaces the OIDC-callback-only filter (#456): every other target kept its
+    query, so `GET /health?access_token=<token>` logged the token. The whole
+    query component goes, with no parameter-name list to keep in sync.
+
+    Installed on two loggers, because uvicorn has two request-target shapes:
+    the `uvicorn.access` 5-tuple `(client, method, target, version, status)`,
+    and on `uvicorn.error` the WebSocket handshake lines (`args` =
+    `(client, target[, status])`) plus the `websockets` library's DEBUG
+    request line (both formats). `get_path_with_query_string` percent-quotes
+    the path, so the first literal `?` always starts the query (a `%3F` in the
+    path stays `%3F`). The `websockets` DEBUG header lines are **dropped**:
+    one of them is the Authorization header. Any other record is left alone.
+    """
+
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple) and len(record.args) == 5:
-            client, method, target, version, status = record.args
-            if isinstance(target, str) and unquote(target.split("?", 1)[0]).rstrip("/") == "/admin/auth/oidc/callback":
-                record.args = (client, method, target.split("?", 1)[0], version, status)
+        try:
+            msg = record.msg
+            if record.name == "uvicorn.error" and msg in _WS_HEADER_LINES:
+                return False
+            args = record.args
+            if not isinstance(args, tuple):
+                return True
+            if record.name == "uvicorn.access" and len(args) == 5:
+                client, method, target, version, status = args
+                record.args = (client, method, _strip_query(target), version, status)
+            elif not isinstance(msg, str):
+                return True
+            elif msg.startswith(_WS_HANDSHAKE_PREFIX) and len(args) in (2, 3):
+                record.args = (args[0], _strip_query(args[1]), *args[2:])
+            elif msg == _WS_REQUEST_LINE_SANSIO and len(args) == 3:
+                record.args = (args[0], _strip_query(args[1]), args[2])
+            elif msg == _WS_REQUEST_LINE_LEGACY and len(args) == 1:
+                record.args = (_strip_query(args[0]),)
+        except Exception:  # noqa: BLE001 - a filter may not raise
+            pass
         return True
+
+
+def _install_access_filters() -> None:
+    for name in ("uvicorn.access", "uvicorn.error"):
+        target = logging.getLogger(name)
+        for existing in list(target.filters):
+            # The pre-#456 callback-only filter, left by an earlier
+            # configuration in this process.
+            if type(existing).__name__ == "OIDCCallbackAccessFilter":
+                target.removeFilter(existing)
+        if not any(isinstance(f, AccessLogQueryFilter) for f in target.filters):
+            target.addFilter(AccessLogQueryFilter())
 
 
 def configure_logging(
@@ -402,9 +633,7 @@ def configure_logging(
         resolved_level = level if level is not None else settings.log_level
         resolved_fmt = fmt if fmt is not None else settings.log_format
 
-        access = logging.getLogger("uvicorn.access")
-        if not any(isinstance(f, OIDCCallbackAccessFilter) for f in access.filters):
-            access.addFilter(OIDCCallbackAccessFilter())
+        _install_access_filters()
         logging.getLogger("httpx2").setLevel(logging.WARNING)
         logging.getLogger("httpcore2").setLevel(logging.WARNING)
         root = logging.getLogger()

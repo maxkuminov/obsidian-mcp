@@ -20,6 +20,7 @@ from src.auth.session import get_active_session_user
 from src.config import settings
 from src.database import async_session
 from src.limiter import limiter
+from src.logging_setup import submitted_tag
 from src.models.db import OAuthClient, OAuthCode, OAuthToken
 from src.oauth import cimd, client_assertion
 from src.oauth import resource as oauth_resource
@@ -105,7 +106,8 @@ def _hash(value: str) -> str:
 #
 # * **Provenance is in the name.** `client_id` may hold only a value read from
 #   an `oauth_clients` row; the caller's form field goes in
-#   `client_id_submitted` and nowhere else (D15). Each helper takes both and
+#   `client_id_submitted` and nowhere else (D15), and only as its keyed
+#   `submitted_tag()`, never verbatim (#456). Each helper takes both and
 #   drops the submitted one the moment a row has resolved.
 # * **The subject is the trusted client address** for every refusal, because a
 #   refusal resolved no credential. Only the records about an authenticated
@@ -620,6 +622,15 @@ async def oauth_protected_resource_mcp():
 # --- Dynamic Client Registration ---
 
 
+def _utf8_encodable(value: str) -> bool:
+    """True when `value` encodes as UTF-8 strictly (no lone surrogates)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 @router.post("/register")
 @limiter.limit("3/minute")
 async def register_client(request: Request):
@@ -637,6 +648,13 @@ async def register_client(request: Request):
     if not isinstance(client_name, str) or not client_name.strip() or len(client_name) > 255:
         _registration_refused(request, "invalid_client_metadata")
         return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+    # A JSON body can carry an unpaired surrogate (`"\ud800"`), which the
+    # database driver refuses with an error whose text quotes the start of the
+    # argument — a channel into the log that no field policy covers (#456 D5).
+    # Refused here, with the field's existing refusal, before any statement.
+    if not _utf8_encodable(client_name):
+        _registration_refused(request, "invalid_client_metadata")
+        return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
     if (
         not isinstance(redirect_uris, list)
         or not redirect_uris
@@ -646,6 +664,11 @@ async def register_client(request: Request):
         _registration_refused(request, "invalid_redirect_uri")
         return JSONResponse({"error": "redirect_uris required"}, status_code=400)
     if len(set(redirect_uris)) != len(redirect_uris):
+        _registration_refused(request, "invalid_redirect_uri")
+        return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
+    # #456 D5, as for `client_name`. `scope` needs no such check: the closed
+    # set `_validate_scope` accepts already refuses it before the database.
+    if not all(_utf8_encodable(uri) for uri in redirect_uris):
         _registration_refused(request, "invalid_redirect_uri")
         return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
 
@@ -749,8 +772,8 @@ async def register_client(request: Request):
         await session.commit()
 
     # After the commit (D17). `client_id` is server-generated and public; the
-    # name is the client's own text and is marked as such. The `client_secret`
-    # this route just minted appears in **no** field and in no message — the
+    # name is the client's own text and is logged only as its tag (#456).
+    # The `client_secret` this route just minted appears in **no** field and in no message — the
     # canary test captures the value the response carries and asserts its
     # absence from every record.
     security_events.emit(
@@ -758,7 +781,7 @@ async def register_client(request: Request):
         level=logging.INFO,
         subject=security_events.subject_for(request=request),
         client_id=client_id,
-        client_name_submitted=client_name,
+        client_name_submitted=submitted_tag(client_name),
         scope=scope,
         count=len(redirect_uris),
         client_ip=security_events.client_ip(request),

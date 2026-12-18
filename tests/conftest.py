@@ -336,6 +336,45 @@ def published_vault_root_snapshot():
     vault_overlap.reset_snapshot_state()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _route_templates_registered():
+    """Register the real app's route templates once per run (#456).
+
+    The `route` field renders as the template of the route a path matched, and
+    the table is registered by `src.main` at import. A full run imports
+    `src.main` during collection anyway (31 test modules do), so without this a
+    single-file run and a full run would disagree about every `route` value.
+    """
+    import src.main  # noqa: F401 - registers at module end
+    from fastapi import FastAPI
+
+    from src import logging_setup
+    from src.auth.routes import router as auth_router
+
+    # The suite's app is built in single-user mode, which leaves out the
+    # login/logout/OIDC routes; production runs multi-user. Register the
+    # multi-user route set so a panel-auth record renders as it would there.
+    superset = FastAPI()
+    superset.router.routes.extend(src.main.app.routes)
+    if not any(
+        getattr(route, "path", None) == "/admin/auth/login"
+        for route in superset.router.routes
+    ):
+        superset.include_router(auth_router)
+    logging_setup.register_route_templates(superset)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_route_templates():
+    """A test that registers its own route table gets the real one back."""
+    from src import logging_setup
+
+    table, templates = logging_setup._route_table, logging_setup._route_templates
+    yield
+    logging_setup._route_table, logging_setup._route_templates = table, templates
+
+
 @pytest.fixture
 def unpublished_vault_root_snapshot():
     """Opt in to the never-published state for one test.

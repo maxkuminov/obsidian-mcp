@@ -12,7 +12,8 @@ What is asserted, in the order the design argues it:
   suppressor forced open, carrying a `<rfc_code>.<sub_reason>` that says which
   check refused.
 * **Provenance.** `client_id` may hold only a value read from a row;
-  `client_id_submitted` is the only place the caller's form field appears;
+  `client_id_submitted` is the only place the caller's form field appears, and
+  only as its keyed `submitted_tag()` (#456);
   `user_id` and `grant_id` are simply **absent** on the early refusals that
   resolved neither.
 * **After the commit** (D17) — a failed commit leaves no issuance, no rotation
@@ -29,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from starlette.requests import Request
 
-from src.logging_setup import build_payload
+from src.logging_setup import build_payload, submitted_tag
 from src.models.db import OAuthCode, OAuthToken
 from src.oauth import routes as oauth
 from src.services import security_events
@@ -212,7 +213,7 @@ def test_an_unknown_code_carries_only_the_submitted_client_id(monkeypatch, event
     record = events.one("oauth_token_refused")
     assert record.reason == "invalid_grant.unknown_code"
     # Nothing resolved, so nothing unsuffixed may appear (D15).
-    assert record.client_id_submitted == "whatever-they-typed"
+    assert record.client_id_submitted == submitted_tag("whatever-they-typed")
     assert not hasattr(record, "client_id")
     assert not hasattr(record, "user_id")
     assert not hasattr(record, "grant_id")
@@ -266,7 +267,7 @@ def test_an_unsupported_grant_type_is_refused_once(monkeypatch, events):
     assert events.attempted == ["oauth_token_refused"]
     record = events.one("oauth_token_refused")
     assert record.reason == "unsupported_grant_type.grant_type_not_supported"
-    assert record.client_id_submitted == "c9"
+    assert record.client_id_submitted == submitted_tag("c9")
 
 
 # --- /token, refresh_token ------------------------------------------------
@@ -410,7 +411,7 @@ def test_an_unknown_refresh_token_resolves_nothing_and_says_so(monkeypatch, even
     assert response.status_code == 400
     record = events.one("oauth_token_refused")
     assert record.reason == "invalid_grant.unknown_token"
-    assert record.client_id_submitted == "guessed"
+    assert record.client_id_submitted == submitted_tag("guessed")
     assert not hasattr(record, "client_id")
     assert not hasattr(record, "user_id")
     assert not hasattr(record, "grant_id")
@@ -644,7 +645,7 @@ def test_a_state_mismatch_is_refused_with_its_reason(monkeypatch, events):
     assert body(response)["error"] == "invalid_state"
     record = events.one("oauth_authorize_refused")
     assert record.reason == "state_mismatch"
-    assert record.client_id_submitted == "client123"
+    assert record.client_id_submitted == submitted_tag("client123")
     assert not hasattr(record, "client_id")
 
 
@@ -745,8 +746,8 @@ def test_a_registration_records_the_public_facts_and_not_the_secret(
     record = events.one("oauth_client_registered")
     assert record.levelno == logging.INFO
     assert record.client_id == registration["client_id"]
-    # The name is the client's own text, and is marked as such.
-    assert record.client_name_submitted == "Some Connector"
+    # The name is the client's own text, logged only as its tag (#456).
+    assert record.client_name_submitted == submitted_tag("Some Connector")
     assert record.count == 2
     rendered = " ".join(str(value) for value in record.__dict__.values())
     assert secret not in rendered

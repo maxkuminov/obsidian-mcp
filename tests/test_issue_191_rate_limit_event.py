@@ -172,16 +172,17 @@ def test_the_response_is_slowapis_own_and_unchanged(events):
 
 
 def test_the_route_is_the_path_and_never_the_query_string(events):
-    """`route` is `request.url.path`. There is no field a query could ride in
-    (design D2), and this is the one handler that sees an arbitrary URL."""
+    """`route` is the matched route template (#456), never the raw path and
+    never the query. There is no field a query could ride in (design D2), and
+    this is the one handler that sees an arbitrary URL."""
     handler, _ = events
-    request = _request(path="/oauth/token")
+    request = _request(path="/token")
     request.scope["query_string"] = b"client_secret=hunter2&code=abc"
 
     main._rate_limit_handler(request, RateLimitExceeded(_limit()))
 
     (record,) = handler.named("rate_limit_exceeded")
-    assert fields(record)["route"] == "/oauth/token"
+    assert fields(record)["route"] == "/token"
     blob = repr(fields(record)) + record.getMessage()
     assert "hunter2" not in blob and "client_secret" not in blob
 

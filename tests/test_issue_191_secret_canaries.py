@@ -983,3 +983,91 @@ def test_a_minted_transfer_token_never_reaches_a_record(monkeypatch, sink, tmp_p
     assert tags == {"sha:" + digest[:8]}, "the tag is the only permitted form"
 
     sink.assert_absent(token, digest)
+
+
+# --- submitted: a credential pasted into a client identifier (#456) --------
+#
+# `client_id_submitted` / `client_name_submitted` used to hold the caller's
+# text up to 64 characters — the full length of every token this server
+# issues. Each test plants a 64-hex canary (token-shaped) in the client field
+# of one endpoint, on a path that records the unresolved value, and asserts no
+# 12-character fragment reaches any record or rendered line.
+
+
+def _token_canary() -> str:
+    return secrets.token_hex(32)
+
+
+def test_a_token_pasted_as_client_id_at_the_code_exchange_never_reaches_a_record(sink):
+    pasted = _token_canary()
+    response = asyncio.run(
+        oauth._handle_auth_code({"client_id": pasted}, _request("/token"))
+    )
+    assert response.status_code == 400
+    assert sink.records
+    sink.assert_absent(pasted)
+
+
+def test_a_token_pasted_as_client_id_at_the_refresh_never_reaches_a_record(
+    monkeypatch, sink
+):
+    pasted = _token_canary()
+    session = FakeSession(clients=[FakeClient()], tokens=[])
+    monkeypatch.setattr(oauth, "async_session", lambda: session)
+    response = asyncio.run(
+        oauth._handle_refresh(
+            {"refresh_token": "unknown", "client_id": pasted}, _request("/token")
+        )
+    )
+    assert response.status_code == 400
+    assert sink.records
+    sink.assert_absent(pasted)
+
+
+def test_a_token_pasted_as_client_id_at_authorize_never_reaches_a_record(
+    monkeypatch, sink
+):
+    pasted = _token_canary()
+    monkeypatch.setattr(oauth.settings, "multi_user_mode", False, raising=False)
+    response = asyncio.run(
+        oauth._authorize_get(
+            _request("/authorize", method="GET"),
+            response_type="token",
+            client_id=pasted,
+            redirect_uri=REGISTERED_URI,
+            code_challenge="x",
+            code_challenge_method="S256",
+            scope="read",
+            state="s",
+        )
+    )
+    assert response.status_code == 400
+    assert sink.records
+    sink.assert_absent(pasted)
+
+
+def test_a_token_pasted_as_client_id_at_revoke_never_reaches_a_record(
+    monkeypatch, sink
+):
+    pasted = _token_canary()
+    session = FakeSession(clients=[FakeClient()], tokens=[])
+    monkeypatch.setattr(oauth, "async_session", lambda: session)
+    request = _request("/revoke")
+    request._form = {"token": "unknown-token", "client_id": pasted}
+    response = asyncio.run(oauth.revoke_token.__wrapped__(request))
+    assert response.status_code == 200
+    assert sink.records
+    sink.assert_absent(pasted)
+
+
+def test_a_token_pasted_as_a_dcr_client_name_never_reaches_a_record(monkeypatch, sink):
+    pasted = _token_canary()
+    monkeypatch.setattr(oauth, "async_session", lambda: _CollectingSession())
+    response = asyncio.run(
+        oauth.register_client.__wrapped__(
+            _RegisterRequest({"client_name": pasted, "redirect_uris": [REGISTERED_URI]})
+        )
+    )
+    assert response.status_code == 201
+    assert sink.records
+    sink.assert_absent(pasted)
