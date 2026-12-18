@@ -47,5 +47,5 @@ Strict mode is off by default and enabled per test with `strict_fields()`. Every
 
 - [x] 6.1 `pytest tests` and `make test-integration` (`tests/integration/test_oauth_cimd_pg.py` asserts on `client_id_submitted`). No whole-suite strict run: strict and production-drop behaviour are each pinned per test (§3).
 - [x] 6.2 `openspec validate oauth-log-no-caller-text --strict`.
-- [ ] 6.3 `openspec-verifier`, then an adversarial Codex pass (auth and logging surface). Framing for Codex: a false negative ships a credential to the shared log sink; a false positive costs an operator one field, never a response. Give it the "Review round 1" table and L1–L7 as already decided.
-- [ ] 6.4 Archive (`openspec archive oauth-log-no-caller-text -y`) and docs as the last commits. One PR, `Closes #456`.
+- [x] 6.3 `openspec-verifier`, then an adversarial Codex pass (auth and logging surface). Framing for Codex: a false negative ships a credential to the shared log sink; a false positive costs an operator one field, never a response. Give it the "Review round 1" table and L1–L7 as already decided.
+- [x] 6.4 Archive (`openspec archive oauth-log-no-caller-text -y`) and docs as the last commits. One PR, `Closes #456`.
