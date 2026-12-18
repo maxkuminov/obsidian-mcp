@@ -521,6 +521,12 @@ point of logging them at that level.
   `Authorization` header), and no server-generated URL puts a secret in a
   path; a secret reaches the access path only if a caller types one into a URL
   by hand.
+* **The `websockets` library's other DEBUG lines are not filtered** (#456).
+  The request line loses its query and the header lines are dropped, but its
+  `! invalid handshake` lines carry `exc_info`, and an `InvalidHeader*`
+  exception can quote the value of the offending handshake header (an
+  `Upgrade`, `Sec-WebSocket-*` or `Origin` value, never `Authorization`).
+  They exist only with `uvicorn.error` at DEBUG, which no deployment runs.
 * **Two channels outside the field policy** are not covered by #456: caller
   text inside an exception message rendered in a `tool_exception` `stack`
   (an `OSError` quoting an over-long path argument), and the MCP SDK's own
@@ -557,7 +563,7 @@ point of logging them at that level.
 | `panel_oidc_link_set` | INFO | `actor_user_id`, `user_id`, `username`, `mode`, `client_ip`, `route` | An admin set an expected email (`mode` `expect`) or bound a subject (`bind`), after the commit (#416) |
 | `panel_oidc_link_removed` | INFO | `actor_user_id`, `user_id`, `username`, `count`, `client_ip`, `route` | An admin unlinked an account, after the commit; `count` is the sessions revoked (#416) |
 
-OIDC successes reuse `panel_login_succeeded` after the existing session mint commits. Refusals use the normal bounded suppressor. No provider subject, group, code, token, state, nonce, verifier or upstream exception text enters these events. Since #456 the server strips the query from **every** uvicorn request target, not only the callback's: `AccessLogQueryFilter` (installed by `configure_logging` on `uvicorn.access`, and on `uvicorn.error` for the WebSocket handshake lines `"WebSocket <target>" [accepted]|403|<status>`, which `uvicorn[standard]` logs even though the app has no WebSocket route) cuts each target at its first `?`, with no parameter-name list. uvicorn percent-quotes the path first, so a `%3F` in a path is not cut. The raw path stays: no route carries a secret in a path segment (#456 design, "Path segments"). Proxy logs need the corresponding deployment setting before activation. Other Uvicorn logs keep their existing formatting.
+OIDC successes reuse `panel_login_succeeded` after the existing session mint commits. Refusals use the normal bounded suppressor. No provider subject, group, code, token, state, nonce, verifier or upstream exception text enters these events. Since #456 the server strips the query from **every** uvicorn request target, not only the callback's: `AccessLogQueryFilter` (installed by `configure_logging` on `uvicorn.access`, and on `uvicorn.error` for the WebSocket handshake lines `"WebSocket <target>" [accepted]|403|<status>`, which `uvicorn[standard]` logs even though the app has no WebSocket route, plus the `websockets` library's DEBUG request line `< GET <target> HTTP/1.1`, which uvicorn routes to the same logger) cuts each target at its first `?`, with no parameter-name list. That library's DEBUG header lines (`< name: value`, `> name: value`, Authorization and cookies among them) are dropped outright. uvicorn percent-quotes the path first, so a `%3F` in a path is not cut. The raw path stays: no route carries a secret in a path segment (#456 design, "Path segments"). Proxy logs need the corresponding deployment setting before activation. Other Uvicorn logs keep their existing formatting.
 
 **The refusal reasons are a closed set** (`security_events.OIDC_REFUSAL_REASONS`;
 `tests/test_oidc_callback_linking.py` checks that the reasons the code can emit,

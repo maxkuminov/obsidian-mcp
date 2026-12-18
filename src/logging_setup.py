@@ -542,13 +542,24 @@ def installed_stream_handler() -> logging.Handler | None:
 #: 403 and other status — all start with this format prefix (#456).
 _WS_HANDSHAKE_PREFIX = '%s - "WebSocket %s"'
 
+#: The `websockets` library's DEBUG handshake lines. uvicorn hands both of its
+#: `websockets` implementations the `uvicorn.error` logger, so they arrive
+#: there: the request line (sansio `'< %s %s %s'` = method, target, protocol;
+#: legacy `'< GET %s HTTP/1.1'` = target) and one line per request and
+#: response header (`'< %s: %s'`, `'> %s: %s'`) — Authorization, Cookie and
+#: Set-Cookie included.
+_WS_REQUEST_LINE_SANSIO = "< %s %s %s"
+_WS_REQUEST_LINE_LEGACY = "< GET %s HTTP/1.1"
+_WS_HEADER_LINES = frozenset({"< %s: %s", "> %s: %s"})
+
 
 def _strip_query(target):
     return target.split("?", 1)[0] if isinstance(target, str) and "?" in target else target
 
 
 class AccessLogQueryFilter(logging.Filter):
-    """No uvicorn request-target line carries a query string, for any target.
+    """No uvicorn request-target line carries a query string, for any target,
+    and no WebSocket handshake header line is emitted at all.
 
     Replaces the OIDC-callback-only filter (#456): every other target kept its
     query, so `GET /health?access_token=<token>` logged the token. The whole
@@ -556,26 +567,33 @@ class AccessLogQueryFilter(logging.Filter):
 
     Installed on two loggers, because uvicorn has two request-target shapes:
     the `uvicorn.access` 5-tuple `(client, method, target, version, status)`,
-    and the WebSocket handshake lines on `uvicorn.error` (`args` =
-    `(client, target[, status])`). `get_path_with_query_string` percent-quotes
+    and on `uvicorn.error` the WebSocket handshake lines (`args` =
+    `(client, target[, status])`) plus the `websockets` library's DEBUG
+    request line (both formats). `get_path_with_query_string` percent-quotes
     the path, so the first literal `?` always starts the query (a `%3F` in the
-    path stays `%3F`). Any other record is left alone; nothing is ever dropped.
+    path stays `%3F`). The `websockets` DEBUG header lines are **dropped**:
+    one of them is the Authorization header. Any other record is left alone.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
+            msg = record.msg
+            if record.name == "uvicorn.error" and msg in _WS_HEADER_LINES:
+                return False
             args = record.args
             if not isinstance(args, tuple):
                 return True
             if record.name == "uvicorn.access" and len(args) == 5:
                 client, method, target, version, status = args
                 record.args = (client, method, _strip_query(target), version, status)
-            elif (
-                isinstance(record.msg, str)
-                and record.msg.startswith(_WS_HANDSHAKE_PREFIX)
-                and len(args) in (2, 3)
-            ):
+            elif not isinstance(msg, str):
+                return True
+            elif msg.startswith(_WS_HANDSHAKE_PREFIX) and len(args) in (2, 3):
                 record.args = (args[0], _strip_query(args[1]), *args[2:])
+            elif msg == _WS_REQUEST_LINE_SANSIO and len(args) == 3:
+                record.args = (args[0], _strip_query(args[1]), args[2])
+            elif msg == _WS_REQUEST_LINE_LEGACY and len(args) == 1:
+                record.args = (_strip_query(args[0]),)
         except Exception:  # noqa: BLE001 - a filter may not raise
             pass
         return True

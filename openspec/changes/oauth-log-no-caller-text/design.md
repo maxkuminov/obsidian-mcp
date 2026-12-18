@@ -86,10 +86,13 @@ Asked explicitly in review (B4): does any path segment carry a secret, which wou
 
 ### D4. Uvicorn request targets lose their query on both logger paths
 
-`AccessLogQueryFilter(logging.Filter)` is installed on **two** loggers, idempotently, and returns `True` every time (it rewrites, never drops):
+`AccessLogQueryFilter(logging.Filter)` is installed on **two** loggers, idempotently. It rewrites, and drops only the header lines below:
 
 - on `uvicorn.access`, for a record whose `args` is a 5-tuple with a `str` target: the target is cut at its first `?`;
-- on `uvicorn.error`, for a record whose `msg` starts with `'%s - "WebSocket %s"'` and whose `args` is a tuple of length 2 or 3 with a `str` second element: that element is cut at its first `?`. Every other `uvicorn.error` record is left alone.
+- on `uvicorn.error`, for a record whose `msg` starts with `'%s - "WebSocket %s"'` and whose `args` is a tuple of length 2 or 3 with a `str` second element: that element is cut at its first `?`;
+- on `uvicorn.error`, the `websockets` library's DEBUG handshake lines (implementation review round 1 found them: uvicorn passes both of its `websockets` implementations the `uvicorn.error` logger). The request line, sansio `'< %s %s %s'` (method, target, protocol) and legacy `'< GET %s HTTP/1.1'` (target), has its target cut the same way. The header lines `'< %s: %s'` and `'> %s: %s'`, one per request or response header including `Authorization`, `Cookie` and `Set-Cookie`, are **dropped**, because redacting a value would need a header-name list. `wsproto` logs no such lines.
+
+Every other `uvicorn.error` record is left alone. A regression test drives a real HTTP→WebSocket upgrade through uvicorn's h11 protocol into each installed implementation at DEBUG and captures every record.
 
 The first `?` in the target is always the query separator: `get_path_with_query_string` percent-quotes the decoded path, so a `?` that was `%3F` in the request is logged as `%3F` and is not cut (the first draft said the opposite; corrected). `configure_logging` installs exactly one instance per logger and removes an `OIDCCallbackAccessFilter` a previous configuration left. Tests exercise uvicorn's real record shapes: the access line, and the WebSocket `[accepted]`, `403` and `%d` lines, after two configurations, plus a path containing `%3F`.
 

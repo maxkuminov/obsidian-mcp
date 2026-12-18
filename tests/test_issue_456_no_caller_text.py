@@ -592,3 +592,152 @@ def test_the_pinned_format_strings_match_the_installed_uvicorn():
         for fmt, _args in WS_FMTS:
             assert fmt in source, (name, fmt)
         assert 'logging.getLogger("uvicorn.error")' in source, name
+
+
+# --- a real HTTP→WebSocket upgrade, every record at DEBUG ------------------
+#
+# The format-string tests above missed the `websockets` library's own DEBUG
+# lines, which uvicorn routes to `uvicorn.error`. This drives uvicorn's h11
+# protocol over an in-memory transport through the upgrade into each
+# installed WebSocket implementation and captures every record.
+
+
+class _MemoryTransport:
+    def __init__(self):
+        self.written = bytearray()
+        self.closed = False
+        self.protocol = None
+
+    def get_extra_info(self, name, default=None):
+        return {"peername": ("127.0.0.1", 9999), "sockname": ("127.0.0.1", 8000)}.get(
+            name, default
+        )
+
+    def write(self, data):
+        self.written.extend(data)
+
+    def writelines(self, chunks):
+        for chunk in chunks:
+            self.write(chunk)
+
+    def close(self):
+        self.closed = True
+
+    def is_closing(self):
+        return self.closed
+
+    def set_protocol(self, protocol):
+        self.protocol = protocol
+
+    def get_protocol(self):
+        return self.protocol
+
+    def pause_reading(self):
+        pass
+
+    def resume_reading(self):
+        pass
+
+    def abort(self):
+        self.closed = True
+
+    def can_write_eof(self):
+        return False
+
+    def set_write_buffer_limits(self, high=None, low=None):
+        pass
+
+    def get_write_buffer_size(self):
+        return 0
+
+
+async def _refusing_ws_app(scope, receive, send):
+    if scope["type"] == "websocket":
+        await receive()
+        await send({"type": "websocket.close", "code": 1008})
+
+
+def _installed_ws_impls():
+    import importlib.util
+
+    impls = ["websockets", "websockets-sansio"]
+    if importlib.util.find_spec("wsproto") is not None:
+        impls.append("wsproto")
+    return impls
+
+
+@pytest.mark.parametrize("ws_impl", _installed_ws_impls())
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_a_real_websocket_upgrade_logs_no_query_and_no_header_at_debug(ws_impl):
+    import uvicorn
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+    from uvicorn.server import ServerState
+
+    query_canary = "WSQ" + hashlib.sha256(b"q").hexdigest()[:24]
+    bearer_canary = "WSB" + hashlib.sha256(b"b").hexdigest()[:24]
+    logging_setup._install_access_filters()
+    error_logger = logging.getLogger("uvicorn.error")
+    records: list[logging.LogRecord] = []
+
+    class _Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    grab = _Grab(level=1)
+    level, propagate = error_logger.level, error_logger.propagate
+    error_logger.addHandler(grab)
+    error_logger.setLevel(1)
+    error_logger.propagate = False
+    request = (
+        f"GET /health?code={query_canary} HTTP/1.1\r\n"
+        "Host: example.test\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        f"Authorization: Bearer {bearer_canary}\r\n"
+        "\r\n"
+    ).encode()
+
+    async def drive():
+        config = uvicorn.Config(
+            _refusing_ws_app, ws=ws_impl, lifespan="off", log_config=None,
+            proxy_headers=False,
+        )
+        protocol = H11Protocol(config=config, server_state=ServerState(), app_state={})
+        transport = _MemoryTransport()
+        protocol.connection_made(transport)
+        protocol.data_received(request)
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if transport.written:
+                break
+        upgraded = transport.protocol
+        if upgraded is not None and hasattr(upgraded, "connection_lost"):
+            upgraded.connection_lost(None)
+        await asyncio.sleep(0.05)
+        return transport
+
+    try:
+        transport = asyncio.run(drive())
+    finally:
+        error_logger.removeHandler(grab)
+        error_logger.setLevel(level)
+        error_logger.propagate = propagate
+
+    assert transport.written, "the upgrade produced no response"
+    rendered = "\n".join(
+        part
+        for record in records
+        for part in (record.getMessage(), StructuredFormatter().format(record))
+    )
+    # Not vacuous: the handshake line (and, for the `websockets`
+    # implementations, the DEBUG request line) did reach the logger.
+    assert "/health" in rendered
+    if ws_impl.startswith("websockets"):
+        assert any(
+            r.msg in ("< %s %s %s", "< GET %s HTTP/1.1") for r in records
+        ), [r.msg for r in records]
+    assert query_canary not in rendered
+    assert bearer_canary not in rendered
+    assert not any(r.msg in ("< %s: %s", "> %s: %s") for r in records)

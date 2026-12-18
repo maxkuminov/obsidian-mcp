@@ -154,7 +154,7 @@ Every security record's `route` field SHALL hold the path template of the first 
 - **THEN** its template SHALL appear in `route` without any change to the logging module
 
 ### Requirement: The application access log SHALL NOT carry any query component
-The query filter SHALL remove everything from the first `?` of the request target of every uvicorn HTTP access-log record and of every uvicorn WebSocket handshake record on the `uvicorn.error` logger, for every path and with no list of parameter names, and SHALL leave each record otherwise unchanged and never suppress it. It SHALL replace the filter that stripped the query only from the OIDC callback, and configuring logging more than once SHALL leave exactly one such filter on each of the two loggers.
+The query filter SHALL remove everything from the first `?` of the request target of every uvicorn HTTP access-log record and of every uvicorn WebSocket handshake record on the `uvicorn.error` logger (uvicorn's own handshake lines and the `websockets` library's DEBUG request line in both of its formats), for every path and with no list of parameter names, SHALL drop the `websockets` library's DEBUG request- and response-header lines on that logger, and SHALL leave every other record unchanged. It SHALL replace the filter that stripped the query only from the OIDC callback, and configuring logging more than once SHALL leave exactly one such filter on each of the two loggers.
 
 #### Scenario: An arbitrary target loses its query
 - **WHEN** uvicorn logs `GET /health?access_token=SECRET`
@@ -167,6 +167,10 @@ The query filter SHALL remove everything from the first `?` of the request targe
 #### Scenario: A WebSocket handshake loses its query
 - **WHEN** uvicorn logs a refused WebSocket handshake to `/health?code=SECRET` with status 403, and an accepted one to `/x?code=SECRET`
 - **THEN** neither rendered line SHALL contain `SECRET`, and other `uvicorn.error` records SHALL be unchanged
+
+#### Scenario: A real upgrade at DEBUG logs no query and no header
+- **WHEN** a WebSocket upgrade to `/health?code=SECRET` carrying `Authorization: Bearer TOKEN` is driven through uvicorn's HTTP protocol into each installed WebSocket implementation, with `uvicorn.error` at DEBUG
+- **THEN** no record captured on that logger SHALL contain `SECRET` or `TOKEN`, no header line SHALL be emitted, and the request line SHALL still be logged with its path
 
 #### Scenario: An encoded question mark in the path is not a query
 - **WHEN** a request path contains a percent-encoded `?` and no query
