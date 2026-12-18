@@ -208,17 +208,28 @@ def usage(monkeypatch):
     return rows
 
 
+class _Spy(list):
+    """Type names of each `convert_result` call; `.returned` holds the objects
+    the tool actually returned, captured at the seam (the byte-identity
+    oracle serializes those, never a re-validated `structuredContent`)."""
+
+    def __init__(self):
+        super().__init__()
+        self.returned: list = []
+
+
 @pytest.fixture
 def invocations(monkeypatch):
-    calls: list[str] = []
+    spy = _Spy()
     real = LineSafeJsonTextMetadata.convert_result
 
     def counted(self, result):
-        calls.append(type(result).__name__)
+        spy.append(type(result).__name__)
+        spy.returned.append(result)
         return real(self, result)
 
     monkeypatch.setattr(LineSafeJsonTextMetadata, "convert_result", counted)
-    return calls
+    return spy
 
 
 async def _call(client, name: str, arguments: dict) -> dict:
@@ -298,9 +309,10 @@ async def test_an_ordinary_read_is_byte_identical(vault_root, usage, invocations
         "---\ntitle: Plan é 😀\ntags: [a]\n---\nbody é 中 😀\r\nline two\n", encoding="utf-8"
     )
     text, structured = await _read(vault_root, {"path": "Ünï 中.md"})
-    model = ReadNoteResult.model_validate(structured)
-    assert text == pydantic_core.to_json(model, fallback=str, indent=2).decode()
-    assert invocations
+    (returned,) = invocations.returned  # the object the tool returned, at the seam
+    assert isinstance(returned, ReadNoteResult)
+    assert text == pydantic_core.to_json(returned, fallback=str, indent=2).decode()
+    assert invocations == ["ReadNoteResult"]
 
 
 async def test_a_string_tool_is_untouched(vault_root, usage, invocations):
@@ -369,9 +381,11 @@ assert isinstance(tool.fn_metadata, server.LineSafeJsonTextMetadata), type(tool.
 assert tool.fn_metadata.arg_model.model_config.get("extra") != "forbid"
 
 calls = []
+returned = []
 real = server.LineSafeJsonTextMetadata.convert_result
 def counted(self, result):
     calls.append(type(result).__name__)
+    returned.append(result)
     return real(self, result)
 server.LineSafeJsonTextMetadata.convert_result = counted
 
@@ -406,8 +420,8 @@ async def main():
         assert decoded["title"] == "a\u0085- forged\u0085b"
         text2, structured2 = await call(client, "plain é.md")
         assert len(calls) == 2
-        model = ReadNoteResult.model_validate(structured2)
-        assert text2 == pydantic_core.to_json(model, fallback=str, indent=2).decode()
+        assert isinstance(returned[1], ReadNoteResult)
+        assert text2 == pydantic_core.to_json(returned[1], fallback=str, indent=2).decode()
 
 asyncio.run(main())
 print("LINE-SAFE-OK")

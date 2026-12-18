@@ -65,4 +65,4 @@ None.
   - an end-to-end `read_note` through the in-process MCP client, checking the text block's value and line safety and an ordinary read's byte identity;
   - a task refusal and a partial `move_note` with a separator in a symlinked folder's target name.
 - **Size:** S. Two small helpers, one `FuncMetadata` subclass with its installer, a one-line size fix, and about twelve test cases. Spec round 2 is folded in (design review record).
-- **Docs:** `docs/architecture/rate-limits.md` ("One caller-visible refusal shape": the line-safety rule), and a CHANGELOG/README release note line.
+- **Docs:** `docs/architecture/rate-limits.md` ("One caller-visible refusal shape": the line-safety rule), `docs/architecture/vault-tools.md` (`read_note`'s text block), and the CLAUDE.md key decision. The release note goes in the GitHub release at tag time.

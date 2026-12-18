@@ -50,5 +50,5 @@ Refs #442 (part A). Read `proposal.md`, `design.md` (D1–D5, L1–L3, review re
 ## 5. Docs and archive (last commits of the branch)
 
 - [x] 5.1 `docs/architecture/rate-limits.md` ("One caller-visible refusal shape"): the line-safety rule, the escape set and byte identity. `docs/architecture/vault-tools.md`: `read_note`'s JSON text block.
-- [ ] 5.2 CLAUDE.md key-decision line (done). **Deviation:** the release note goes in the GitHub release at tag time, because the repo has no CHANGELOG file.
+- [x] 5.2 CLAUDE.md key-decision line. **Deviation:** the release note goes in the GitHub release at tag time, because the repo has no CHANGELOG file.
 - [ ] 5.3 `openspec archive refusal-sentinel-line-safe -y`, at the end only, on instruction.

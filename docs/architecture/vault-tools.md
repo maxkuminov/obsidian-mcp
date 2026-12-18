@@ -1361,7 +1361,8 @@ the pinned wheel — `mcp/server/fastmcp/utilities/func_metadata.py`):
    filename stem, so a file name alone could put a standalone forged line into
    the text. `server.LineSafeJsonTextMetadata` (a `FuncMetadata` subclass that
    delegates to the SDK's `convert_result`) rewrites only the `TextContent.text`
-   through `refusals.line_safe_text`, which writes that set as `\uXXXX`. So
+   through `refusals.line_safe_text`, which writes that set, plus any
+   surrogate code point, as `\uXXXX`. So
    `json.loads(text) == structuredContent` still holds, an ordinary result is
    byte-identical, and `structuredContent`, the output schema, the direct
    `call_tool` pair and usage classification are untouched (it runs after
