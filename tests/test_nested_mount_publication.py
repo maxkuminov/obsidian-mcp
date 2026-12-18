@@ -666,14 +666,25 @@ def test_the_mount_identity_probe_creates_nothing(vault, monkeypatch):
     assert sorted(p.name for p in vault.iterdir()) == before
 
 
+@pytest.fixture
+def main_module():
+    """`src.main`, imported during fixture setup rather than in a test body.
+
+    Its first import runs `configure_logging()`, which removes every root
+    handler, including the one `caplog` captures through. Importing here, before
+    the call phase installs that handler, keeps the test independent of whether
+    an earlier test already imported the module (#453)."""
+    import src.main
+
+    return src.main
+
+
 def test_a_kernel_without_the_mount_id_bit_warns_and_keeps_serving(
-    vault, monkeypatch, caplog
+    vault, monkeypatch, caplog, main_module
 ):
     """The decision, asserted: `STATX_MNT_ID` is a transfer-write minimum, not
     a server floor. Exiting would trade a transfer-only capability for a
     whole-server outage — the false-positive direction."""
-    import src.main as main_module
-
     _statx_without_the_mnt_id_bit(monkeypatch)
     vault_fs.reset_mount_identity_state()
     try:
