@@ -239,8 +239,10 @@ def submitted_tag(value) -> str | None:
 
     `tag:` + the first 8 hex of HMAC-SHA256 under a `SECRET_KEY`-derived key
     (the same value yields the same tag, so repeats correlate; a log reader
-    without the key cannot test a guess against it — a password pasted into a
-    client id is guessable, a random token is not), then the character class
+    without the key cannot test a guess against it offline — a password
+    pasted into a client id is guessable, a random token is not; one who can
+    also send requests can still compare the tag of a submitted guess, #456
+    L8), then the character class
     and the length, so an operator still sees "somebody sent a 64-hex value as
     a client_id". Never the text itself. `empty/0` for the empty string;
     `None` (field absent) for a non-string or when no key is available. Never

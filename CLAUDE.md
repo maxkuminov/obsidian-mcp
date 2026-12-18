@@ -268,7 +268,8 @@ update it in the same change.** What stays here is the short list:
   SECRET_KEY-derived key>/<hex|b64url|text>/<len>`, `empty/0`); `emit` and the
   formatter drop anything else (strict raises), and the field-allowlist AST
   sweep checks provenance in both `emit` keywords and literal `extra=`. Keyed
-  so a log reader cannot test a password guess; a `SECRET_KEY` rotation breaks
+  so a log reader cannot test a password guess offline (online comparison
+  through a submitted guess is accepted, L8); a `SECRET_KEY` rotation breaks
   tag correlation (`python -m scripts.log_tag` computes one). `route` is the
   template of the effective route matched (`register_route_templates`, from
   FastAPI's `iter_route_contexts`, never a hand list) or `{unrouted}`.

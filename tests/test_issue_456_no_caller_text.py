@@ -741,3 +741,24 @@ def test_a_real_websocket_upgrade_logs_no_query_and_no_header_at_debug(ws_impl):
     assert query_canary not in rendered
     assert bearer_canary not in rendered
     assert not any(r.msg in ("< %s: %s", "> %s: %s") for r in records)
+
+
+@pytest.mark.parametrize("value", [b"abc", b"abc\n", b"a\r\nb", b""])
+def test_the_log_tag_script_tags_stdin_byte_for_byte(value):
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if k != "SECRET_KEY"}
+    env["SECRET_KEY"] = "a-test-key-for-the-script"
+    out = subprocess.run(
+        [sys.executable, "-m", "scripts.log_tag"],
+        input=value, capture_output=True, cwd=root, env=env, timeout=60,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.decode().strip() == logging_setup.submitted_tag_for_secret(
+        value.decode(), "a-test-key-for-the-script"
+    )
+    assert b"a-test-key" not in out.stdout + out.stderr

@@ -146,14 +146,20 @@ that did not. So the name carries the role:
     of the shared sink an offline check — prefix, exact length and class — to
     run a dictionary against, and the misplaced value that matters after a
     token is a human password pasted into `client_id`. With the key, a reader
-    without it cannot test a guess; an operator who holds it computes a
+    without it cannot test a guess **offline**; an operator who holds it computes a
     value's tag with `printf %s 'value' | python -m scripts.log_tag` and
     searches for it. **The trade-off:** a `SECRET_KEY` rotation changes every
     tag, so a value tried before and after a rotation shows two unrelated
     tags. Rotation is already a hard boundary (it ends panel sessions and
     re-derives the `cimd_` row ids), and an investigation across it still has
     `client_ip`, time, class and length. Length and class stay visible to
-    every reader; they narrow a guess but cannot confirm one.
+    every reader; they narrow a guess but cannot confirm one offline.
+    **Online comparison is not prevented** (#456 L8): the tag is
+    deterministic, so a log reader who can also send requests can submit a
+    guess (to `/token` or `/revoke`, unauthenticated) and compare the tag it
+    produces with an existing record. That costs one request per guess,
+    through the failed-request budgets and the suppressor, and needs both log
+    access and request access; it never yields the key. Accepted.
   * **`username_submitted` is unchanged**: verbatim, truncated to 64
     characters. That is the one remaining written-down accepted limitation —
     a password or token pasted into the username box is logged up to 64
@@ -512,6 +518,9 @@ point of logging them at that level.
 
 * **`username_submitted` is verbatim up to 64 characters** (above); open
   decision (#456 Q1).
+* **A submitted tag resists offline guessing only** (#456 L8). A reader of
+  the log who can also send requests can submit a guess and compare its tag
+  with an existing record, one request per guess (above).
 * **`cimd_host` and `resource_host` can carry caller text** (#456 L2). Both
   are the IDNA host of a caller-supplied `https://` URL, so a caller can put a
   secret there on purpose — a 43-character verifier or a lowercase password in
