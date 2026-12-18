@@ -762,3 +762,110 @@ def test_the_log_tag_script_tags_stdin_byte_for_byte(value):
         value.decode(), "a-test-key-for-the-script"
     )
     assert b"a-test-key" not in out.stdout + out.stderr
+
+
+# --- the real application wiring (#456 implementation review) -------------
+#
+# The in-process tests above run after `tests/conftest.py` has registered a
+# table of its own, so they cannot show that `src/main.py` registers one. These
+# import `src.main` in a fresh process per mode and read the table it built.
+
+_REGISTRATION_PROBE = r"""
+import json, sys
+from src import logging_setup
+import src.main  # noqa: F401 - the import is the registration under test
+table = [(p.pattern, t) for p, t in logging_setup._route_table]
+print("PROBE " + json.dumps({
+    "table": table,
+    "templates": sorted(logging_setup._route_templates),
+    "token": logging_setup.route_for_log("/token"),
+    "mcp": logging_setup.route_for_log("/mcp/"),
+    "multi": bool(src.main.settings.multi_user_mode),
+}))
+"""
+
+
+@pytest.mark.parametrize("multi_user", ["true", "false"])
+def test_importing_the_app_registers_its_own_table_in_both_modes(tmp_path, multi_user):
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(root),
+        "VAULT_PATH": str(vault),
+        "DATABASE_URL": "postgresql+asyncpg://test:test@localhost/test",
+        "SECRET_KEY": "test",
+        "EMBEDDING_ALLOW_PLAINTEXT": "true",
+        "MCP_HOSTNAME": "",
+        "MULTI_USER_MODE": multi_user,
+        "OMCP_TEST_TRUST_ENV": "1",
+    }
+    # cwd is the tmp dir, not the repo: `Settings` reads a relative `.env`.
+    result = subprocess.run(
+        [sys.executable, "-c", _REGISTRATION_PROBE],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=180,
+    )
+    line = next(
+        (l for l in result.stdout.splitlines() if l.startswith("PROBE ")), None
+    )
+    assert result.returncode == 0 and line, result.stderr[-3000:]
+    probe = json.loads(line[len("PROBE "):])
+    assert probe["multi"] is (multi_user == "true")
+    assert len(probe["table"]) > 50
+    assert probe["token"] == "/token"
+    assert probe["mcp"] == "/mcp/{path}"
+    assert ("/admin/auth/login" in probe["templates"]) is (multi_user == "true")
+    # L4 on the table the app itself built.
+    seen: dict[str, str] = {}
+    for pattern, template in probe["table"]:
+        assert seen.setdefault(pattern, template) == template, pattern
+
+
+class _NoKeyResult:
+    def first(self):
+        return None
+
+
+class _NoKeySession:
+    """`APIKeyMiddleware._authenticate`'s lookup, answering "no such key"."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, *a, **k):
+        return _NoKeyResult()
+
+
+@pytest.mark.parametrize("path", ["/mcp/", "/mcp", "/"], ids=["mcp-slash", "mcp-bare", "bearer-root"])
+def test_an_unknown_bearer_through_the_real_app_logs_the_mount_template(
+    monkeypatch, captured, path
+):
+    import src.main
+    from src.mcp_server import auth as mcp_auth
+    from src.services import rate_limits
+
+    monkeypatch.setattr(mcp_auth, "async_session", lambda: _NoKeySession())
+    rate_limits.reset_state_for_tests()
+    bearer = "omcp_" + CANARY
+    # No `with`: the lifespan (database, indexer) is not what is under test.
+    client = TestClient(src.main.app, base_url="https://localhost")
+    response = client.post(
+        path,
+        headers={"Authorization": f"Bearer {bearer}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 401, (response.status_code, response.text[:300])
+    (record,) = captured.named("auth_failure")
+    assert record.route == "/mcp/{path}"
+    assert build_payload(record)["route"] == "/mcp/{path}"
