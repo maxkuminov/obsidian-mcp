@@ -1327,7 +1327,11 @@ def _response_size(result) -> int:
     """
     if isinstance(result, BaseModel):
         try:
-            return len(pydantic_core.to_json(result, fallback=str, indent=2).decode())
+            # The text block is the SDK's JSON with line separators escaped
+            # (#442 part A, `server.LineSafeJsonTextMetadata`); measure that.
+            return len(refusals.line_safe_text(
+                pydantic_core.to_json(result, fallback=str, indent=2).decode()
+            ))
         except Exception as exc:  # pragma: no cover — accounting never fails a call
             # `error_type` and no traceback: the failure is a serialisation of
             # the *result*, so its message and frames quote note content. The

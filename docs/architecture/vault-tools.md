@@ -1356,6 +1356,23 @@ the pinned wheel — `mcp/server/fastmcp/utilities/func_metadata.py`):
    (`model_validate(result).model_dump(mode="json")`). So every value must be
    made JSON-safe *when the model is built* — never inside a serializer, or the
    two renderings diverge. A parity test pins them equal.
+   **The text block is line-safe** (#442 part A, mcp 1.30.0). `pydantic_core.to_json`
+   leaves U+0085, U+2028, U+2029, DEL and C1 raw, and `title` falls back to the
+   filename stem, so a file name alone could put a standalone forged line into
+   the text. `server.LineSafeJsonTextMetadata` (a `FuncMetadata` subclass that
+   delegates to the SDK's `convert_result`) rewrites only the `TextContent.text`
+   through `refusals.line_safe_text`, which writes that set, plus any
+   surrogate code point, as `\uXXXX`. So
+   `json.loads(text) == structuredContent` still holds, an ordinary result is
+   byte-identical, and `structuredContent`, the output schema, the direct
+   `call_tool` pair and usage classification are untouched (it runs after
+   `_tracked`). It applies only to `LINE_SAFE_JSON_TEXT_TOOLS` (`read_note`,
+   the one model-valued JSON text tool; the 31 string tools' text is prose and
+   is left alone, and a test fails if the set drifts). It is installed
+   unconditionally, not tied to `MCP_REJECT_UNKNOWN_ARGUMENTS`, and
+   `_response_size` measures the escaped text. A note whose content really
+   holds U+2028 now shows `\u2028` in the text block, with the same decoded
+   value.
 2. Optional pydantic fields serialize as `null`. `null` in `content` is not the
    same statement as no `content`, so the model's `_OmitNone` serializer drops
    `None` from both renderings. `""`, `[]` and `False` are answers and survive.
