@@ -4,12 +4,12 @@ Refs #442 (part A). Read `proposal.md`, `design.md` (D1–D5, L1–L3, review re
 
 ## 1. Sentinel (`src/services/refusals.py`)
 
-- [ ] 1.1 Escape helpers. The module keeps importing nothing from the application.
+- [x] 1.1 Escape helpers. The module keeps importing nothing from the application.
   - `LINE_SAFE_ESCAPE_SET` (D1);
   - `line_safe_text(serialized: str) -> str` (D2);
   - `line_safe_json(obj, **kwargs)` = `line_safe_text(json.dumps(obj, ensure_ascii=False, **kwargs))`.
-- [ ] 1.2 `sentinel_line` uses `line_safe_json(..., separators=(",", ":"))`. The field order is unchanged.
-- [ ] 1.3 Unit tests:
+- [x] 1.2 `sentinel_line` uses `line_safe_json(..., separators=(",", ":"))`. The field order is unchanged.
+- [x] 1.3 Unit tests:
   - a canonical path with U+2028 on a task refusal;
   - `task_move_incomplete` with `path` and `destination_path` holding U+0085, and field order;
   - a valid `task_move_incomplete` whose `destination_path` holds DEL, C1 and U+DCFF;
@@ -19,13 +19,13 @@ Refs #442 (part A). Read `proposal.md`, `design.md` (D1–D5, L1–L3, review re
 
 ## 2. Model-valued JSON text block (D4)
 
-- [ ] 2.1 Context7 check against `mcp==1.30.0` that `Tool.run(convert_result=True)` calls `self.fn_metadata.convert_result`, and that `FuncMetadata` is a non-frozen pydantic model. Record the finding in design.md D4.
-- [ ] 2.2 In `src/mcp_server/server.py`, run the installer unconditionally, before `_forbid_unknown_arguments`:
+- [x] 2.1 Context7 check against `mcp==1.30.0` that `Tool.run(convert_result=True)` calls `self.fn_metadata.convert_result`, and that `FuncMetadata` is a non-frozen pydantic model. Record the finding in design.md D4.
+- [x] 2.2 In `src/mcp_server/server.py`, run the installer unconditionally, before `_forbid_unknown_arguments`:
   - `LINE_SAFE_JSON_TEXT_TOOLS = frozenset({"read_note"})`;
   - `LineSafeJsonTextMetadata(FuncMetadata)`, delegating to `super().convert_result` and escaping only `TextContent.text` in the tuple;
   - `_install_line_safe_json_text(server)`.
-- [ ] 2.3 `_response_size` applies `refusals.line_safe_text` to the model's JSON.
-- [ ] 2.4 Tests through an in-process MCP client session:
+- [x] 2.3 `_response_size` applies `refusals.line_safe_text` to the model's JSON.
+- [x] 2.4 Tests through an in-process MCP client session:
   - the separator title, separator content and real `not_found` scenarios, with the usage classification unchanged;
   - `response_size` equals the client's text length;
   - ordinary byte identity;
@@ -33,12 +33,12 @@ Refs #442 (part A). Read `proposal.md`, `design.md` (D1–D5, L1–L3, review re
   - an invocation counter on the installed `convert_result`, run with `MCP_REJECT_UNKNOWN_ARGUMENTS` both true and false;
   - a direct `mcp.call_tool` still returns the pair;
   - `LINE_SAFE_JSON_TEXT_TOOLS` equals the registered tools with an output model and no output wrapping.
-- [ ] 2.5 `tools/list`: the existing `test_issue_358` oracle (ordered names plus full entries against v3) and the v3 fixture tests pass unchanged.
+- [x] 2.5 `tools/list`: the existing `test_issue_358` oracle (ordered names plus full entries against v3) and the v3 fixture tests pass unchanged.
 
 ## 3. Refusals carrying canonical paths, end to end
 
-- [ ] 3.1 A task-tool refusal through a symlinked folder whose target's name holds U+2028: the sentinel is the last `splitlines()` line and decodes to the canonical path.
-- [ ] 3.2 A `move_note(rewrite_links=true)` self-rewrite `concurrent_write`: the canonical destination (holding U+2029) is in `path`, with no `destination_path` and no `nothing_written`, and the sentinel is last.
+- [x] 3.1 **Deviation:** tested offline below the tool. `open_mutable` proves the canonical path and `_task_refusal` renders it; the full `complete_task` needs the database. A task-tool refusal through a symlinked folder whose target's name holds U+2028: the sentinel is the last `splitlines()` line and decodes to the canonical path.
+- [x] 3.2 **Deviation:** a unit test on `_concurrent_write_refusal`, called exactly as `move_note` calls it; the race is not reproducible offline. A `move_note(rewrite_links=true)` self-rewrite `concurrent_write`: the canonical destination (holding U+2029) is in `path`, with no `destination_path` and no `nothing_written`, and the sentinel is last.
 
 ## 4. Gates
 
@@ -48,6 +48,6 @@ Refs #442 (part A). Read `proposal.md`, `design.md` (D1–D5, L1–L3, review re
 
 ## 5. Docs and archive (last commits of the branch)
 
-- [ ] 5.1 `docs/architecture/rate-limits.md` ("One caller-visible refusal shape"): the line-safety rule, the escape set and byte identity. `docs/architecture/vault-tools.md`: `read_note`'s JSON text block.
-- [ ] 5.2 CLAUDE.md key-decision line; README / CHANGELOG release note.
+- [x] 5.1 `docs/architecture/rate-limits.md` ("One caller-visible refusal shape"): the line-safety rule, the escape set and byte identity. `docs/architecture/vault-tools.md`: `read_note`'s JSON text block.
+- [ ] 5.2 CLAUDE.md key-decision line (done). **Deviation:** the release note goes in the GitHub release at tag time, because the repo has no CHANGELOG file.
 - [ ] 5.3 `openspec archive refusal-sentinel-line-safe -y`, at the end only, on instruction.

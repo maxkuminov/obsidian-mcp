@@ -207,7 +207,10 @@ update it in the same change.** What stays here is the short list:
   rate-refused call spends no `quota_counters` slot. Every refusal raised
   inside `_tracked` ends with one parseable line,
   `MCP-REFUSAL {"code":…,"retry_after_seconds":…}`, carried identically into a
-  structured tool's error field; the transport 429s (failed-auth budget,
+  structured tool's error field, and **line-safe** (#442 part A: U+0085,
+  U+2028/2029, DEL/C1 and surrogates written `\uXXXX`, ordinary payloads
+  byte-identical; `read_note`'s JSON text block likewise, via
+  `LineSafeJsonTextMetadata`; prose is not escaped); the transport 429s (failed-auth budget,
   transfer redemption) are deliberately outside that contract. `rate_limited` and enforced `slot_timeout`
   rows are coalesced — a row stands for `1 + suppressed` refusals.
 - **New API keys get `DEFAULT_DAILY_REQUEST_LIMIT` (5,000); existing keys are

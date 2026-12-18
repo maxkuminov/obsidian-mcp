@@ -67,6 +67,8 @@ The output-model validation inside `super()` runs unchanged, a direct `mcp.call_
 
 **When.** It runs after the last registration and **unconditionally**, before `_forbid_unknown_arguments`, which then sets `arg_model` on the new object. Both orders are safe, because the replacement copies every field; the fixed order just keeps one shape. It does not depend on `MCP_REJECT_UNKNOWN_ARGUMENTS`.
 
+**Seam confirmed (task 2.1).** In the pinned `mcp==1.30.0` wheel, `Tool.run(convert_result=True)` calls `self.fn_metadata.convert_result(result)` (`tools/base.py:109`), and `FuncMetadata` is a non-frozen pydantic model (`utilities/func_metadata.py:88`). The SDK docs (Context7, v1.30.0) confirm the same split: a model return is structured with a JSON text block, and primitives are wrapped in `{"result": …}`. Implemented as specified.
+
 **Why not `CallToolResult`** (dropped from round 1's options, Codex round 2). Returning one from the registration wrapper changes the shape a direct `call_tool` returns (`tests/test_issue_149_read_note_framing.py:220–225`). It also makes the low-level server skip its normal output validation path. The subclass keeps both.
 
 **Size accounting.** `_response_size` (`tools.py:1317`) measures a model result as `pydantic_core.to_json(result, fallback=str, indent=2)`. It applies `refusals.line_safe_text` to that string, so the logged `response_size` equals the text the client receives. Classification still reads the typed outcome, never the text.
@@ -89,6 +91,7 @@ For a refusal payload with no character of `S` in any value, the sentinel line i
 - **L1.** Result *prose* is not changed here. A path, title or tag with a line break in a refusal's prose, a success line or a listing row still renders raw (PR B, parked on `wt-442-path-escape`). The sentinel stays the last line, so a forged `MCP-REFUSAL` in the prose is never the authoritative one.
 - **L2.** The text block's spelling changes for content holding a character of `S` (D5); decoded values do not.
 - **L3.** Tools that return plain strings get no text-level change beyond their sentinel line. Their prose is PR B's scope.
+- **L4.** The JSON-RPC envelope's `structuredContent` still carries raw U+2028/U+2029/U+0085. That is the transport's own valid JSON, outside this change, and SSE framing splits only on CR, LF and CRLF, so it does not break framing. The shared test harness `h.payload` splits responses with `splitlines` and so breaks on such a value. This change's tests split on `\n` instead and leave the harness unchanged.
 
 ## Review record
 

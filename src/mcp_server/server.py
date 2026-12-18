@@ -1,8 +1,9 @@
 from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 from pydantic import ConfigDict
 
 from src.auth.session import current_principal
@@ -10,6 +11,7 @@ from src.config import settings
 from src.mcp_server.auth import current_permission
 from src.mcp_server.read_result import ReadNoteResult
 from src.mcp_server.tool_permissions import visible
+from src.services import refusals
 from src.mcp_server.tools import (
     add_task_impl,
     check_upload_impl,
@@ -1992,6 +1994,59 @@ def _forbid_unknown_arguments(server: FastMCP) -> None:
         )
         tool.parameters["additionalProperties"] = False
 
+
+#: Tools whose text block is JSON text: a pydantic model return type that
+#: FastMCP does not wrap in `{"result": …}` (#442 part A, design D4). The
+#: string tools are deliberately absent — their text is prose, not JSON — and
+#: `tests/test_refusal_sentinel_line_safe.py` fails if this set drifts from
+#: the registered tools with an output model and no output wrapping.
+LINE_SAFE_JSON_TEXT_TOOLS = frozenset({"read_note"})
+
+
+class LineSafeJsonTextMetadata(FuncMetadata):
+    """`FuncMetadata` whose result conversion escapes line separators in the
+    JSON text block (#442 part A, design D4).
+
+    Delegates to the SDK's own `convert_result`, so output-model validation,
+    `structuredContent` and the `(content, structured)` pair a direct
+    `call_tool` returns are exactly the SDK's; only each `TextContent.text`
+    passes through `refusals.line_safe_text`, which is the identity on text
+    without a character of `LINE_SAFE_ESCAPE_SET`. It runs after the tool
+    body and `_tracked`, so usage classification saw the untouched model."""
+
+    def convert_result(self, result):
+        converted = super().convert_result(result)
+        if not isinstance(converted, tuple):
+            return converted
+        unstructured, structured = converted
+        safe = [
+            block.model_copy(update={"text": refusals.line_safe_text(block.text)})
+            if isinstance(block, TextContent) else block
+            for block in unstructured
+        ]
+        return safe, structured
+
+
+def _install_line_safe_json_text(server: FastMCP) -> None:
+    """Swap each `LINE_SAFE_JSON_TEXT_TOOLS` tool's metadata for a
+    `LineSafeJsonTextMetadata` carrying the same field values. pydantic
+    refuses assignment to `fn_metadata.convert_result`, so the object is
+    replaced; `Tool.fn_metadata` is an ordinary field (`_forbid_unknown_arguments`
+    already assigns into it). Unconditional: it does not depend on
+    `MCP_REJECT_UNKNOWN_ARGUMENTS`, and runs before it so that pass sets
+    `arg_model` on the new object."""
+    for tool in server._tool_manager.list_tools():
+        if tool.name not in LINE_SAFE_JSON_TEXT_TOOLS:
+            continue
+        old = tool.fn_metadata
+        if isinstance(old, LineSafeJsonTextMetadata):
+            continue
+        tool.fn_metadata = LineSafeJsonTextMetadata(
+            **{name: getattr(old, name) for name in type(old).model_fields}
+        )
+
+
+_install_line_safe_json_text(mcp)
 
 # `MCP_REJECT_UNKNOWN_ARGUMENTS=false` is the rollback: the SDK's ignore
 # behaviour and unmodified schemas. `src/main.py` logs it at WARNING on start.

@@ -43,11 +43,35 @@ line is in, and `as_payload` renders only the fields that vocabulary uses.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 #: The line-initial token that introduces the machine-readable line. Fixed, and
 #: deliberately not a word an ordinary sentence of refusal prose starts with.
 SENTINEL = "MCP-REFUSAL"
+
+#: The characters `json.dumps(..., ensure_ascii=False)` and
+#: `pydantic_core.to_json` leave raw that must never reach a machine line
+#: (#442 part A, design D1): DEL and C1 (U+0085 NEL among them), U+2028,
+#: U+2029, and every surrogate code point. JSON already escapes C0, so with
+#: this set no character `str.splitlines` treats as a break survives raw.
+LINE_SAFE_ESCAPE_SET = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+
+
+def line_safe_text(serialized: str) -> str:
+    """Already-serialized JSON text with every `LINE_SAFE_ESCAPE_SET`
+    character written as `\\uXXXX` (design D2).
+
+    Sound only on JSON text: outside string literals such text is ASCII, so a
+    matched character is always inside a string, where the escape decodes to
+    the same code point. The identity when nothing matches, so ordinary
+    output is byte-identical."""
+    return LINE_SAFE_ESCAPE_SET.sub(lambda m: f"\\u{ord(m.group(0)):04x}", serialized)
+
+
+def line_safe_json(obj, **kwargs) -> str:
+    """`json.dumps(obj, ensure_ascii=False, **kwargs)`, made line-safe."""
+    return line_safe_text(json.dumps(obj, ensure_ascii=False, **kwargs))
 
 # ── The closed code set ─────────────────────────────────────────────────────
 #
@@ -348,10 +372,13 @@ def sentinel_line(refusal: Refusal) -> str:
 
     `separators` without spaces and `ensure_ascii=False` keep it to one compact
     line; `sort_keys` is deliberately **not** used, so the field order is the
-    declaration order a reader of this module sees.
+    declaration order a reader of this module sees. `line_safe_json` escapes
+    the separators `ensure_ascii=False` would leave raw (#442 part A), so a
+    canonical path holding U+2028 cannot split the line or push a forged one
+    after it; a payload without them renders byte-identically.
     """
-    return f"{SENTINEL} " + json.dumps(
-        refusal.as_payload(), ensure_ascii=False, separators=(",", ":")
+    return f"{SENTINEL} " + line_safe_json(
+        refusal.as_payload(), separators=(",", ":")
     )
 
 

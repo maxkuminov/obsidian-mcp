@@ -229,6 +229,19 @@ MCP-REFUSAL {"code":"rate_limited","scope":"principal","limit":600,"limit_unit":
 
 - The sentinel `MCP-REFUSAL` is **line-initial** and the JSON is **one line**,
   so the pair survives being quoted into a transcript.
+- **The line is line-safe** (#442 part A). `json.dumps(..., ensure_ascii=False)`
+  leaves U+0085, U+2028, U+2029, DEL, the rest of C1 and surrogates raw, and a
+  sentinel's `path` / `destination_path` is the *canonical* path, resolved
+  through any symlinked folder, so it can hold one without the caller ever
+  typing it. `refusals.line_safe_json` writes exactly that set as `\uXXXX`
+  after serializing (JSON already escapes C0). The decoded payload and field
+  order are unchanged, an ordinary payload renders **byte-identically**, and the
+  sentinel is the last element of both `split("\n")` and `splitlines()`. The
+  decode equality holds for Unicode scalars plus *isolated* surrogates (a
+  high-low pair would be joined by any JSON decoder). The refusal *prose* is
+  not escaped: a path printed there can still carry a raw break *before* the
+  sentinel, which is why the last line is the authoritative one (path
+  escaping in prose is #442 part B, parked).
 - A `str` tool gets prose plus that line; a **structured** tool gets the
   identical complete text in its declared error field through `refusal_result`,
   so both kinds expose the same fields and no output-schema validation can
