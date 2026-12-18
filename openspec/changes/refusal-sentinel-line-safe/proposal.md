@@ -28,9 +28,11 @@ Both fixes are escapes *inside JSON text*. Every decoded value stays exactly the
 
 - **One line-safe JSON serializer,** `line_safe_json(obj, **kwargs)`, in `src/services/refusals.py`. That module imports nothing from the application, so no new dependency edge appears. It is `json.dumps(obj, ensure_ascii=False, **kwargs)` followed by replacing each character of the set `S` with `\uXXXX` (lowercase hex). `S` is U+007F–U+009F, U+2028, U+2029 and U+D800–U+DFFF. JSON already escapes C0.
 - **The sentinel uses it,** keeping the same separators and field order. A refused result still ends in exactly one sentinel line, which is the last element of `str.splitlines()`. Its JSON decodes to the same payload as before.
-- **Structured tool results' text block uses it.** The text content block of `read_note` (the one tool with a structured result) gets the same post-serialization escape, applied to exactly the text the SDK produces today. So `json.loads(text) == structuredContent` holds, and the text is byte-identical whenever no character of `S` occurs.
-  - The seam sits *after* `_tracked` has classified the outcome.
-  - It changes neither the published output schema (the `tools/list` fixtures stay frozen) nor `structuredContent`.
+- **The JSON text block of model-valued results uses it.** That covers only tools whose text block is JSON text (a model return type without output wrapping), which today means `read_note` alone. Their text gets the same post-serialization escape, applied to exactly the text the SDK produces today. So `json.loads(text) == structuredContent` holds, and the text is byte-identical whenever no character of `S` occurs.
+  - The 31 string tools, whose text is prose with a wrapped `{"result": …}` structure, are excluded and unchanged.
+  - The hook is a delegating `FuncMetadata` subclass installed after registration, independently of `MCP_REJECT_UNKNOWN_ARGUMENTS`. It runs after `_tracked` has classified the outcome.
+  - It changes neither the published output schema (the `tools/list` fixtures stay frozen), nor `structuredContent`, nor the pair a direct `call_tool` returns.
+  - The logged `response_size` measures the escaped text.
 - **Byte identity for ordinary input.** When no payload value (or, for the text block, no field) contains a character of `S`, the output is byte-identical to before this change. That is a scenario in each requirement.
 - No new setting, no migration, no new refusal code, no tool schema, description or instructions change.
 
@@ -55,11 +57,12 @@ None.
 
 - **Code:**
   - `src/services/refusals.py`: `line_safe_json`, and `sentinel_line` using it;
-  - one seam for structured-result text in `src/mcp_server/server.py` (or the registration helper it uses);
+  - `LineSafeJsonTextMetadata` and its installer in `src/mcp_server/server.py`;
+  - `_response_size` in `src/mcp_server/tools.py`;
   - the `read_note` sentinel budget (`tools.py:2502`) needs no change, because it measures the rendered line.
 - **Tests:**
   - sentinel unit tests: separators, C1, DEL and a lone surrogate in `path` / `destination_path` / `reason`; decoded payload equal; field order; last line; ordinary bytes identical across every existing refusal golden;
   - an end-to-end `read_note` through the in-process MCP client, checking the text block's value and line safety and an ordinary read's byte identity;
   - a task refusal and a partial `move_note` with a separator in a symlinked folder's target name.
-- **Size:** S. Two small functions, one seam, about six test cases. Codex round 2 verifies the spec first.
+- **Size:** S. Two small helpers, one `FuncMetadata` subclass with its installer, a one-line size fix, and about twelve test cases. Spec round 2 is folded in (design review record).
 - **Docs:** `docs/architecture/rate-limits.md` ("One caller-visible refusal shape": the line-safety rule), and a CHANGELOG/README release note line.
