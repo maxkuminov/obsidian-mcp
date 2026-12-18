@@ -22,7 +22,7 @@ from starlette.requests import Request
 from src.auth import oidc, routes
 from src.config import settings
 from src.limiter import limiter
-from src.logging_setup import OIDCCallbackAccessFilter
+from src.logging_setup import AccessLogQueryFilter
 
 ISSUER = "https://identity.example.test/realms/home"
 CLIENT = "obsidian"
@@ -543,7 +543,7 @@ async def test_callback_refuses_unresolved_identity_without_db_writes(monkeypatc
 def test_callback_access_log_redacted(path):
     record = logging.LogRecord("uvicorn.access", 20, "", 0, "%s %s %s %s %s",
                                ("ip", "GET", path + "?code=secret&state=secret", "1.1", 302), None)
-    assert OIDCCallbackAccessFilter().filter(record)
+    assert AccessLogQueryFilter().filter(record)
     assert "secret" not in record.getMessage()
 
 

@@ -6,7 +6,7 @@ site that logs a refusal.
 
 The short version: **one configuration applied after the SDK has had its way,
 one allow-list of fields, one allowance check per record, one redaction
-function.** Everything below is why each of those is one and not several.
+function per field family.** Everything below is why each of those is one and not several.
 
 ## The SDK wins the import race, so the fix has to run late
 
@@ -81,8 +81,26 @@ row ids (`key_id`, `oauth_token_id`, `grant_id`). `usage_logs` keeps its actor
 columns unchanged — that is the #77 attribution design, and those rows are read
 behind the panel's own authentication rather than shipped to a log sink. Nothing free-text is allow-listed except
 `reason`, which is a closed vocabulary per event. There is no field a path, a
-query string or a request body could ride in — `route` is `request.url.path`
-only.
+query string or a request body could ride in. **`route` is the template of the
+route the path matched, never the raw path** (#456): `/admin/keys/{key_id}/revoke`,
+`/mcp/{path}`, or `{unrouted}` when nothing matches. The request path is caller
+text — an unrouted probe or a path parameter can hold anything the caller typed —
+so it is converted centrally, in `security_events.emit` *and* in the formatter,
+by `logging_setup.route_for_log`, and no call site changes (they keep passing
+`request.url.path`). The table is the running app's own effective route list —
+FastAPI's `iter_route_contexts` (every included router with its prefix, and the
+two mounts) — registered by `register_route_templates(app)` at the end of
+`src/main.py` and again in the lifespan, never a hand-kept list, so a new route
+needs no change here. Registering and converting never raise: an unusable entry
+is skipped and counted, a conversion error is `{unrouted}`, and a value that
+already is a registered template is kept (so the emitter-then-formatter double
+conversion is idempotent even for a typed converter such as `{id:int}`). A
+process with no table (the stdio entry point) renders every `route` as
+`{unrouted}`. The lookup sees only the path, so two routes sharing a pattern with
+different templates would let a record name the sibling; none does, and
+`tests/test_issue_456_no_caller_text.py` fails if one appears. A panel or CSRF
+refusal therefore no longer carries the target row id (`panel_forbidden` names
+actor and owner, not the key) — accepted (#456 L3).
 
 `error_type` is the one dual name: the formatter derives it whenever `exc_info`
 is set and a call site may pass it otherwise; **when both are present the
@@ -98,14 +116,57 @@ that did not. So the name carries the role:
   `oauth_token_id`, `grant_id`, `scope`, `actor_kind`) may hold only a value
   read from a database row;
 * a **`_submitted`** name (`username_submitted`, `client_id_submitted`,
-  `client_name_submitted`) is the only place a caller-supplied identifier
-  appears, is truncated **to 64 characters**, and is **never** a suppression
-  subject. The bound is a written-down accepted limitation, not a guarantee: a
-  caller who pastes a live credential into a username, a client id or a client
-  name field has up to 64 characters of it logged. The fields stay because an
-  operator watching a credential-stuffing burst has to see what was *tried* —
-  a refusal record that withheld the attempted username answers none of the
-  questions such a burst raises — and the bound is the mitigation;
+  `client_name_submitted`) is the only place a caller-supplied identifier that
+  did not resolve appears, and is **never** a suppression subject.
+  * **`client_id_submitted` and `client_name_submitted` never hold the
+    caller's text** (#456). Until #456 they held it verbatim up to 64
+    characters, written down here as an accepted limitation — and 64 is the
+    full length of every access token, refresh token and authorization code
+    this server issues, so a caller who pasted a live credential into
+    `client_id` had all of it logged. That limitation is **reversed**. Both
+    fields hold only `logging_setup.submitted_tag(value)`:
+    `tag:<first 8 hex of HMAC-SHA256>/<hex|b64url|text>/<length>`, or
+    `empty/0` for an empty string (a different fact from absence, which means
+    nothing was supplied). The class and length keep what an operator needs —
+    "a 64-hex value was sent as `client_id`" is the signature of a pasted
+    token — and the value never appears. `security_events.emit` and the
+    formatter both **drop** a value that is not tag-shaped (whole string,
+    before truncation; strict mode raises in `emit`), and the emitter checks
+    before the `LogRecord` exists, so the raw value never becomes a record
+    attribute another handler could read. A plain logger's `extra=` is copied
+    onto the record before any formatter runs, so the AST sweep
+    (`test_issue_190_field_allowlist.py`) also checks provenance in both
+    forms: the value must be a `submitted_tag(...)` call or a field of
+    `cimd.submitted_fields(...)` bound once in the call's own scope (an
+    ambiguous or reassigned name fails). It recognises a logger by the log
+    method plus `extra=`, whatever the receiver is called, and `emit` through
+    any import alias.
+  * **The tag is keyed**, under `HMAC-SHA256(SECRET_KEY,
+    "omcp-log-submitted-tag-v1")`. An unkeyed digest would hand every reader
+    of the shared sink an offline check — prefix, exact length and class — to
+    run a dictionary against, and the misplaced value that matters after a
+    token is a human password pasted into `client_id`. With the key, a reader
+    without it cannot test a guess **offline**; an operator who holds it computes a
+    value's tag with `printf %s 'value' | python -m scripts.log_tag` and
+    searches for it. **The trade-off:** a `SECRET_KEY` rotation changes every
+    tag, so a value tried before and after a rotation shows two unrelated
+    tags. Rotation is already a hard boundary (it ends panel sessions and
+    re-derives the `cimd_` row ids), and an investigation across it still has
+    `client_ip`, time, class and length. Length and class stay visible to
+    every reader; they narrow a guess but cannot confirm one offline.
+    **Online comparison is not prevented** (#456 L8): the tag is
+    deterministic, so a log reader who can also send requests can submit a
+    guess (to `/token` or `/revoke`, unauthenticated) and compare the tag it
+    produces with an existing record. That costs one request per guess,
+    through the failed-request budgets and the suppressor, and needs both log
+    access and request access; it never yields the key. Accepted.
+  * **`username_submitted` is unchanged**: verbatim, truncated to 64
+    characters. That is the one remaining written-down accepted limitation —
+    a password or token pasted into the username box is logged up to 64
+    characters — and it stays because an operator watching a
+    credential-stuffing burst has to see which usernames were *tried*.
+    Whether it should become a tag too is a separate, open decision (#456
+    design, "What `username_submitted` would take");
 * a **`_session`** name (`user_id_session`, `username_session`) is the only
   place a value copied from the session cookie without a database read appears
   — which is exactly what a logout record can honestly say, because the account
@@ -137,11 +198,14 @@ consent, a token exchange, a tool call) only `user_id` is emitted.
 event, not a required one: a record missing a field means the emitting path did
 not have it, and absence is meaningful.
 
-### The single redaction
+### One redaction per field family
 
 `security_events.redacted_token_tag(value)` — `"sha:" + sha256(value)[:8]` — is
 the only function that turns a presented credential into something loggable, and
-`token_tag` is the only field it may occupy. `src/mcp_server/auth.py`'s
+`token_tag` is the only field it may occupy. Its sibling for the other family is
+`logging_setup.submitted_tag(value)` (#456, above): the only value
+`client_id_submitted` and `client_name_submitted` may hold. The two shapes
+cannot be confused — `sha:<8 hex>` has no `/`, `tag:<8 hex>/<class>/<len>` does. `src/mcp_server/auth.py`'s
 `_redacted_prefix` delegates to it so there is one definition and one test.
 
 When no credential was presented the field is **absent**, not `sha:` of the
@@ -236,20 +300,20 @@ nothing binds the request address into a ContextVar (residual R8).
 | `panel_session_reissue_failed` | ERROR | `client_ip`, `error_type`, `reason`, `route`, `user_id` | `src/control_panel/routes.py` `change_password`, when the mint that follows the committed change raised. The change is not rolled back and the browser is signed out. **No `exc_info` and no `str(exc)`**, for `panel_session_revocation_failed`'s reason: the rendered statement's bound parameters include a stored session hash |
 | `oauth_token_issued` | INFO | `cimd_host`, `cimd_ref`, `client_id`, `client_ip`, `grant_id`, `reason`, `scope`, `user_id`, `resource_class`, `resource_host` | `src/oauth/routes.py` `/token`, after the mint's commit |
 | `oauth_token_refreshed` | INFO | `cimd_host`, `cimd_ref`, `client_id`, `client_ip`, `grant_id`, `scope`, `user_id`, `resource_class`, `resource_host` | `src/oauth/routes.py` `/token`, after the rotation's commit |
-| `oauth_token_refused` | WARNING | `cimd_host`, `cimd_ref`, `client_id`, `client_id_submitted`, `client_ip`, `grant_id`, `reason`, `user_id`, `resource_class`, `resource_host` | every `/token` refusal; #357 added `invalid_client.internal_id_submitted` (a live credential presented with a synthetic `cimd_…` id, decided *after* the credential lookup and the unchanged replay/reuse processing) and `invalid_grant.spent_code_internal_id_submitted`; an `https://` submitted client_id is never logged — `cimd_host` + `cimd_ref` stand in for it; `reason` is `<rfc_code>.<sub_reason>`. #325/#326 added `invalid_grant.code_reused` (a revalidated replay of a spent code that revoked nothing live, or one with no lineage), `invalid_grant.client_id_mismatch` on the code exchange (a caller-named client the code was not issued to; revokes nothing), `invalid_grant.spent_code_<check>` — `client_id_mismatch` / `unknown_client` / `authentication_failed` / `redirect_uri_mismatch` / `pkce_verifier_invalid` / `pkce_verification_failed` — for a **spent** code that failed revalidation (the response is the unknown-code 400 byte for byte, so this record is the only place the check is named; revokes nothing) and `invalid_grant.grant_lifetime_exceeded` (a live refresh token at or past its family's absolute deadline; nothing revoked). #420 added client authentication by assertion: `invalid_client.<sub>` on a live code or refresh token (the existing `invalid_client` 401 body, whatever the sub) and `invalid_grant.spent_code_<sub>` on a spent code (the unknown-code 400 byte for byte), `<sub>` one of `client_assertion.SUBS`: `assertion_missing`, `secret_presented`, `assertion_unexpected`, `assertion_type_invalid`, `assertion_malformed`, `assertion_header_invalid`, `assertion_alg_invalid`, `assertion_kid_unknown`, `assertion_key_ambiguous`, `assertion_signature_invalid`, `assertion_claims_invalid`, `assertion_audience_invalid`, `assertion_expired`, `assertion_lifetime_exceeded`, `assertion_not_yet_valid`, `assertion_replayed`, `assertion_replay_cache_full`. A DCR client's failure stays `authentication_failed`. No assertion failure revokes anything. When the caller omitted `client_id` (a `private_key_jwt` client may), `cimd_host`/`cimd_ref` come from the row's URL. Never an assertion, `kid`, `jti` or key |
+| `oauth_token_refused` | WARNING | `cimd_host`, `cimd_ref`, `client_id`, `client_id_submitted` (tag), `client_ip`, `grant_id`, `reason`, `user_id`, `resource_class`, `resource_host` | every `/token` refusal; #357 added `invalid_client.internal_id_submitted` (a live credential presented with a synthetic `cimd_…` id, decided *after* the credential lookup and the unchanged replay/reuse processing) and `invalid_grant.spent_code_internal_id_submitted`; an `https://` submitted client_id is never logged — `cimd_host` + `cimd_ref` stand in for it; `reason` is `<rfc_code>.<sub_reason>`. #325/#326 added `invalid_grant.code_reused` (a revalidated replay of a spent code that revoked nothing live, or one with no lineage), `invalid_grant.client_id_mismatch` on the code exchange (a caller-named client the code was not issued to; revokes nothing), `invalid_grant.spent_code_<check>` — `client_id_mismatch` / `unknown_client` / `authentication_failed` / `redirect_uri_mismatch` / `pkce_verifier_invalid` / `pkce_verification_failed` — for a **spent** code that failed revalidation (the response is the unknown-code 400 byte for byte, so this record is the only place the check is named; revokes nothing) and `invalid_grant.grant_lifetime_exceeded` (a live refresh token at or past its family's absolute deadline; nothing revoked). #420 added client authentication by assertion: `invalid_client.<sub>` on a live code or refresh token (the existing `invalid_client` 401 body, whatever the sub) and `invalid_grant.spent_code_<sub>` on a spent code (the unknown-code 400 byte for byte), `<sub>` one of `client_assertion.SUBS`: `assertion_missing`, `secret_presented`, `assertion_unexpected`, `assertion_type_invalid`, `assertion_malformed`, `assertion_header_invalid`, `assertion_alg_invalid`, `assertion_kid_unknown`, `assertion_key_ambiguous`, `assertion_signature_invalid`, `assertion_claims_invalid`, `assertion_audience_invalid`, `assertion_expired`, `assertion_lifetime_exceeded`, `assertion_not_yet_valid`, `assertion_replayed`, `assertion_replay_cache_full`. A DCR client's failure stays `authentication_failed`. No assertion failure revokes anything. When the caller omitted `client_id` (a `private_key_jwt` client may), `cimd_host`/`cimd_ref` come from the row's URL. Never an assertion, `kid`, `jti` or key |
 | `oauth_token_rotation_failed` | ERROR | `cimd_host`, `cimd_ref`, `client_id`, `client_ip`, `error_type`, `grant_id`, `resource_class`, `resource_host` | the `except Exception` whose traceback is discarded behind a 500 |
 | `oauth_refresh_reuse_detected` | WARNING | `cimd_host`, `cimd_ref`, `client_id`, `client_ip`, `grant_id`, `revoked_tokens`, `user_id`, `resource_class`, `resource_host` | `src/oauth/routes.py` `/token`, when a replayed refresh token killed its whole family (#182) |
 | `oauth_refresh_reuse_revocation_failed` | ERROR | `cimd_host`, `cimd_ref`, `client_id`, `client_ip`, `error_type`, `grant_id`, `user_id`, `resource_class`, `resource_host` | the same branch when the revocation write failed. **No `exc_info`**: a SQLAlchemy error renders the failing statement and its bound parameters, one of which is the token hash |
 | `oauth_code_replay_detected` | WARNING | `cimd_host`, `cimd_ref`, `client_id`, `client_ip`, `grant_id`, `revoked_tokens`, `user_id`, `resource_class`, `resource_host` | `src/oauth/routes.py` `/token`, when a spent authorization code was presented again **after full revalidation** (client, redirect URI, PKCE) and its replay revoked the live family its first exchange issued (#325, RFC 6749 §4.1.2). Only when live tokens were revoked; a replay against an already-dead family, or against a code with no recorded lineage, records `oauth_token_refused` with `invalid_grant.code_reused`. Never a code, verifier, challenge or hash |
 | `oauth_code_replay_revocation_failed` | ERROR | `cimd_host`, `cimd_ref`, `client_id`, `client_ip`, `error_type`, `grant_id`, `user_id`, `resource_class`, `resource_host` | the same branch when the revocation write or a rollback failed; the response is still the constant `invalid_grant` 400. **No `exc_info`**: the failing statement's bound parameters include the code hash |
 | `oauth_consent_granted` | INFO | `cimd_host`, `cimd_ref`, `client_id`, `client_ip`, `outcome`, `registration_kind`, `scope`, `user_id`, `resource_class`, `resource_host` | `/authorize`, after the code row commits. `registration_kind` is `dcr` or `cimd` on every approval (#357); a CIMD approval adds `cimd_host`, `cimd_ref` and `outcome` (`created` / `refreshed` / `unchanged`, the synthetic row's upsert). Exactly one emission per approval — there is no separate registration-path event |
-| `oauth_consent_denied` | INFO | `cimd_host`, `cimd_ref`, `client_id`, `client_id_submitted`, `client_ip`, `user_id`, `resource_class`, `resource_host` | `/authorize` deny |
-| `oauth_authorize_refused` | WARNING | `cimd_host`, `cimd_ref`, `client_id`, `client_id_submitted`, `client_ip`, `reason`, `user_id`, `resource_class`, `resource_host` | every `/authorize` refusal. #357: a CIMD refusal is `client_metadata.<sub>` (`internal_id_submitted`, `url_invalid`, `url_not_canonical`, `fetch_cooldown`, `fetch_budget_exhausted`, `fetch_busy`, `ssrf_refused`, `fetch_failed`, `fetch_timeout`, `http_status`, `too_large`, `content_encoded`, `not_json`, `client_id_mismatch`, `document_invalid`, `redirect_uris_invalid`, `auth_method_unsupported`, `secret_present`, `grant_types_invalid`, `scope_invalid`, `redirect_uri_mismatch`, `metadata_changed`) behind the constant `invalid_client` 400; `client_vanished` is the sweep-won-the-race refusal. #420 added the `private_key_jwt` document rules (`jwks_uri_invalid`, `jwks_uri_cross_origin`, `jwks_inline_refused`, `signing_alg_unsupported`), the approve-time `auth_method_downgrade` (a `private_key_jwt` row whose document now says `none`, refused under the row lock or by the guarded conflict update) and the JWKS fetch and validation (`jwks_fetch_failed`, `jwks_fetch_timeout`, `jwks_http_status`, `jwks_too_large`, `jwks_content_encoded`, `jwks_ssrf_refused`, `jwks_not_json`, `jwks_invalid`, `jwks_private_key`, `jwks_no_usable_key`; admission reuses `fetch_cooldown`, `fetch_budget_exhausted`, `fetch_busy`). The closed set is `cimd.REASONS`. Never a resolved address, SSRF error text, document or JWKS byte |
+| `oauth_consent_denied` | INFO | `cimd_host`, `cimd_ref`, `client_id`, `client_id_submitted` (tag), `client_ip`, `user_id`, `resource_class`, `resource_host` | `/authorize` deny |
+| `oauth_authorize_refused` | WARNING | `cimd_host`, `cimd_ref`, `client_id`, `client_id_submitted` (tag), `client_ip`, `reason`, `user_id`, `resource_class`, `resource_host` | every `/authorize` refusal. #357: a CIMD refusal is `client_metadata.<sub>` (`internal_id_submitted`, `url_invalid`, `url_not_canonical`, `fetch_cooldown`, `fetch_budget_exhausted`, `fetch_busy`, `ssrf_refused`, `fetch_failed`, `fetch_timeout`, `http_status`, `too_large`, `content_encoded`, `not_json`, `client_id_mismatch`, `document_invalid`, `redirect_uris_invalid`, `auth_method_unsupported`, `secret_present`, `grant_types_invalid`, `scope_invalid`, `redirect_uri_mismatch`, `metadata_changed`) behind the constant `invalid_client` 400; `client_vanished` is the sweep-won-the-race refusal. #420 added the `private_key_jwt` document rules (`jwks_uri_invalid`, `jwks_uri_cross_origin`, `jwks_inline_refused`, `signing_alg_unsupported`), the approve-time `auth_method_downgrade` (a `private_key_jwt` row whose document now says `none`, refused under the row lock or by the guarded conflict update) and the JWKS fetch and validation (`jwks_fetch_failed`, `jwks_fetch_timeout`, `jwks_http_status`, `jwks_too_large`, `jwks_content_encoded`, `jwks_ssrf_refused`, `jwks_not_json`, `jwks_invalid`, `jwks_private_key`, `jwks_no_usable_key`; admission reuses `fetch_cooldown`, `fetch_budget_exhausted`, `fetch_busy`). The closed set is `cimd.REASONS`. Never a resolved address, SSRF error text, document or JWKS byte |
 | `oauth_cross_user_client_refused` | WARNING | `actor_user_id`, `client_id`, `client_ip`, `route`, `user_id`, `resource_class`, `resource_host` | `_cross_user_client_error`, the one helper both call sites return |
-| `oauth_client_registered` | INFO | `client_id`, `client_ip`, `client_name_submitted`, `count`, `registration_kind`, `scope` | DCR, after the commit; `registration_kind` is always `dcr` (#357). **Never** the client secret |
-| `oauth_client_registration_refused` | WARNING | `client_ip`, `reason` | DCR refusals |
+| `oauth_client_registered` | INFO | `client_id`, `client_ip`, `client_name_submitted` (tag), `count`, `registration_kind`, `scope` | DCR, after the commit; `registration_kind` is always `dcr` (#357). **Never** the client secret |
+| `oauth_client_registration_refused` | WARNING | `client_ip`, `reason` | DCR refusals. Since #456 a `client_name` or redirect URI that cannot be encoded as UTF-8 (a lone surrogate in the JSON) is refused here, with the field's existing reason and 400, before any statement — otherwise the database driver's error would quote the start of the value into the traceback. A CIMD document's name and redirect URIs get the same check (`document_invalid` / `redirect_uris_invalid`) |
 | `oauth_grant_revoked` | INFO | `cimd_host`, `cimd_ref`, `actor_user_id`, `client_id`, `client_ip`, `count`, `grant_id`, `route`, `user_id` | each HTTP caller, after **its own** commit — never inside `revoke_grant_family` |
-| `oauth_revoke_noop` | INFO | `cimd_host`, `cimd_ref`, `client_id_submitted`, `client_ip`, `reason` | RFC 7009 §2.2 — the response says nothing, so the log must. `internal_id_submitted` (#357) is a synthetic `cimd_…` id, refused before the token lookup |
+| `oauth_revoke_noop` | INFO | `cimd_host`, `cimd_ref`, `client_id_submitted` (tag), `client_ip`, `reason` | RFC 7009 §2.2 — the response says nothing, so the log must. `internal_id_submitted` (#357) is a synthetic `cimd_…` id, refused before the token lookup |
 | `oauth_resource_classified` | INFO | `resource_class`, `resource_host`, `route` | `src/oauth/resource.py` (#357): the RFC 8707 classification-only record, emitted **only** on an `/authorize` or `/token` terminal path with no required outcome event — a successful consent render, the multi-user login redirect, an unhandled exception, a framework 422 (`src/main.py`'s route-aware validation handler: `GET /authorize` classified from the query only, `POST /authorize` and `/token` `unclassified_malformed` with no body read). `resource_class` is `absent` / `accepted_1`…`accepted_4` / `unexpected` / `unclassified_rate_limited` / `unclassified_malformed`; `resource_host` only for `unexpected`, a host and never a path or query |
 | `oauth_revoke_refused` | WARNING | `cimd_host`, `cimd_ref`, `client_id`, `client_ip`, `reason` | `/revoke` client-auth failure, answered `invalid_client` 401; nothing revoked. `reason` is `client_auth_failed` for a secret (DCR) client or, since #420, one of `client_assertion.SUBS` for a CIMD row (`assertion_missing`, `secret_presented`, `assertion_unexpected`, `assertion_type_invalid`, `assertion_malformed`, `assertion_header_invalid`, `assertion_alg_invalid`, `assertion_kid_unknown`, `assertion_key_ambiguous`, `assertion_signature_invalid`, `assertion_claims_invalid`, `assertion_audience_invalid`, `assertion_expired`, `assertion_lifetime_exceeded`, `assertion_not_yet_valid`, `assertion_replayed`, `assertion_replay_cache_full`). A `private_key_jwt` caller that omitted `client_id` is named by its row's URL in `cimd_host`/`cimd_ref` |
 | `oauth_client_jwks_refetched` | INFO (WARNING on `failed`) | `cimd_host`, `client_id`, `client_ip`, `outcome`, `reason`, `route`, `trigger` | `src/oauth/client_assertion.py` pre-phase at `/token` and `/revoke` (#420), one per actual JWKS refetch attempt; never for a cooldown skip, a joined flight, a busy cap or a cache hit. `client_id` is the credential-resolved row; `cimd_host` its URL's host. `trigger` is `kid_miss` or `stale` (`kid_miss` when both hold). `outcome` is `updated`, `kid_still_absent` (the refetched set still lacks the assertion's `kid`; the snapshot is replaced and the request is refused `assertion_kid_unknown`) or `failed`, with `reason` a `jwks_*` sub (a stale-only request then proceeds on the stored snapshot). `route` is the endpoint. Never an assertion, `kid`, `jti`, key, `jwks_uri` or `https://` client id |
@@ -452,6 +516,34 @@ point of logging them at that level.
 
 ## Residuals
 
+* **`username_submitted` is verbatim up to 64 characters** (above); open
+  decision (#456 Q1).
+* **A submitted tag resists offline guessing only** (#456 L8). A reader of
+  the log who can also send requests can submit a guess and compare its tag
+  with an existing record, one request per guess (above).
+* **`cimd_host` and `resource_host` can carry caller text** (#456 L2). Both
+  are the IDNA host of a caller-supplied `https://` URL, so a caller can put a
+  secret there on purpose — a 43-character verifier or a lowercase password in
+  one label, or a 64-hex token across two. Accepted: it takes a URL host built
+  out of the caller's own secret, not a paste into a form field, and the host
+  is what an operator needs to see.
+* **The access log keeps the raw path** (#456 L5). Only the query is
+  stripped. Every route parameter is an integer row id or the public OAuth
+  client id, `/transfer/*` has none (its token travels in the fragment and the
+  `Authorization` header), and no server-generated URL puts a secret in a
+  path; a secret reaches the access path only if a caller types one into a URL
+  by hand.
+* **The `websockets` library's other DEBUG lines are not filtered** (#456).
+  The request line loses its query and the header lines are dropped, but its
+  `! invalid handshake` lines carry `exc_info`, and an `InvalidHeader*`
+  exception can quote the value of the offending handshake header (an
+  `Upgrade`, `Sec-WebSocket-*` or `Origin` value, never `Authorization`).
+  They exist only with `uvicorn.error` at DEBUG, which no deployment runs.
+* **Two channels outside the field policy** are not covered by #456: caller
+  text inside an exception message rendered in a `tool_exception` `stack`
+  (an `OSError` quoting an over-long path argument), and the MCP SDK's own
+  log messages and tracebacks (an unknown prompt name). Both are follow-ups.
+
 * **Nothing bounds event admission** — `mcp-rate-limits` (#188/#194). Log
   retention, shipping and Loki cardinality are operator concerns.
 * **Per-process suppression** under multiple workers (above).
@@ -483,7 +575,7 @@ point of logging them at that level.
 | `panel_oidc_link_set` | INFO | `actor_user_id`, `user_id`, `username`, `mode`, `client_ip`, `route` | An admin set an expected email (`mode` `expect`) or bound a subject (`bind`), after the commit (#416) |
 | `panel_oidc_link_removed` | INFO | `actor_user_id`, `user_id`, `username`, `count`, `client_ip`, `route` | An admin unlinked an account, after the commit; `count` is the sessions revoked (#416) |
 
-OIDC successes reuse `panel_login_succeeded` after the existing session mint commits. Refusals use the normal bounded suppressor. No provider subject, group, code, token, state, nonce, verifier or upstream exception text enters these events. Uvicorn's callback access-log query is filtered in `configure_logging`; proxy logs need the corresponding deployment setting before activation. Other Uvicorn logs keep their existing formatting.
+OIDC successes reuse `panel_login_succeeded` after the existing session mint commits. Refusals use the normal bounded suppressor. No provider subject, group, code, token, state, nonce, verifier or upstream exception text enters these events. Since #456 the server strips the query from **every** uvicorn request target, not only the callback's: `AccessLogQueryFilter` (installed by `configure_logging` on `uvicorn.access`, and on `uvicorn.error` for the WebSocket handshake lines `"WebSocket <target>" [accepted]|403|<status>`, which `uvicorn[standard]` logs even though the app has no WebSocket route, plus the `websockets` library's DEBUG request line `< GET <target> HTTP/1.1`, which uvicorn routes to the same logger) cuts each target at its first `?`, with no parameter-name list. That library's DEBUG header lines (`< name: value`, `> name: value`, Authorization and cookies among them) are dropped outright. uvicorn percent-quotes the path first, so a `%3F` in a path is not cut. The raw path stays: no route carries a secret in a path segment (#456 design, "Path segments"). Proxy logs need the corresponding deployment setting before activation. Other Uvicorn logs keep their existing formatting.
 
 **The refusal reasons are a closed set** (`security_events.OIDC_REFUSAL_REASONS`;
 `tests/test_oidc_callback_linking.py` checks that the reasons the code can emit,

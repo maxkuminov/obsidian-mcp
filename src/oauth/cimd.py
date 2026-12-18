@@ -45,6 +45,7 @@ from urllib.parse import unquote, urlsplit
 from joserfc.jwk import ECKey, RSAKey
 
 from src.config import settings
+from src.logging_setup import submitted_tag
 from src.oauth.scope import VALID_SCOPES, has_vault_scope
 from src.oauth.trust import normalize_redirect_uri, to_ascii_host
 from src.services import rate_limits, transfer
@@ -157,11 +158,6 @@ def ref_for_log(value) -> str | None:
     return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def submitted_for_log(value):
-    """What may go in `client_id_submitted`: never an https client_id (D12)."""
-    return None if is_cimd_client_id(value) else value
-
-
 class SubmittedFields(NamedTuple):
     client_id_submitted: object
     cimd_host: str | None
@@ -172,14 +168,16 @@ def submitted_fields(value, *, resolved: bool = False) -> SubmittedFields:
     """The one definition of how a submitted client_id is logged (D12).
 
     An `https://` value is never logged: `cimd_host` and the 16-hex `cimd_ref`
-    stand in for it. A DCR value goes in `client_id_submitted` unless a row
-    already `resolved` (then only the row's `client_id` may appear, D15).
+    stand in for it. Any other value goes in `client_id_submitted` as its
+    `submitted_tag()` only — never verbatim, because an unresolved value may
+    be anything the caller pasted, a live token included (#456) — unless a
+    row already `resolved` (then only the row's `client_id` may appear, D15).
     Every OAuth emission site that records a submitted client identifier
     takes its three fields from here.
     """
     if is_cimd_client_id(value):
         return SubmittedFields(None, host_for_log(value), ref_for_log(value))
-    return SubmittedFields(None if resolved else value, None, None)
+    return SubmittedFields(None if resolved else submitted_tag(value), None, None)
 
 
 def validate_client_id_url(value: str) -> str:
@@ -342,6 +340,17 @@ def _has_control(value: str) -> bool:
     return any(ord(c) < 0x20 or ord(c) == 0x7F for c in value)
 
 
+def _not_utf8(value: str) -> bool:
+    """A lone surrogate: the driver would refuse it at the upsert with an
+    error quoting the start of the value, a log channel no field policy
+    covers (#456 D5), so it is the constant refusal instead."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
 def validate_document(url: str, document, host: str | None = None) -> Projection:
     if not isinstance(document, dict):
         raise CimdRefusal("not_json", host)
@@ -352,7 +361,7 @@ def validate_document(url: str, document, host: str | None = None) -> Projection
         raise CimdRefusal("document_invalid", host)
     # PostgreSQL text cannot hold NUL; a persisted string with one would fail
     # at the upsert instead of answering the constant refusal (Codex impl R1).
-    if "\x00" in name:
+    if "\x00" in name or _not_utf8(name):
         raise CimdRefusal("document_invalid", host)
     if "client_secret" in document or "client_secret_expires_at" in document:
         raise CimdRefusal("secret_present", host)
@@ -381,7 +390,7 @@ def validate_document(url: str, document, host: str | None = None) -> Projection
         not isinstance(uris, list)
         or not 1 <= len(uris) <= MAX_REDIRECT_URIS
         or any(not isinstance(u, str) or len(u) > MAX_REDIRECT_URI_CHARS for u in uris)
-        or any(_has_control(u) for u in uris)
+        or any(_has_control(u) or _not_utf8(u) for u in uris)
         or len(set(uris)) != len(uris)
     ):
         raise CimdRefusal("redirect_uris_invalid", host)

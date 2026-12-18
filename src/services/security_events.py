@@ -37,7 +37,9 @@ event and the count.
 that turns a presented credential into something loggable, and `sha:` plus eight
 hex characters is the only form in which one may appear. It answers `None` when
 nothing was presented, so the field is *absent* rather than `sha:` of the empty
-string — a constant that reads like a tag.
+string — a constant that reads like a tag. Its sibling for the other field
+family is `logging_setup.submitted_tag` (#456): the only value the two client
+`_submitted` fields may hold, keyed, and checked here before the record exists.
 
 What this does **not** do: it bounds what reaches the log sink and nothing else.
 It never suppresses a `usage_logs` row, and nothing here bounds how many events
@@ -57,7 +59,14 @@ import threading
 import time
 from dataclasses import dataclass
 
-from src.logging_setup import ALLOWED_FIELDS, EMITTER_CONTROL, FORMATTER_OWNED
+from src.logging_setup import (
+    ALLOWED_FIELDS,
+    EMITTER_CONTROL,
+    FORMATTER_OWNED,
+    TAG_ONLY_FIELDS,
+    is_submitted_tag,
+    route_for_log,
+)
 
 #: Records are emitted on their own logger so an operator can select the whole
 #: security stream with one label, and so the module that owns the policy owns
@@ -826,6 +835,20 @@ def _clean_fields(event: str, fields: dict) -> dict:
                     f"{event!r} does not declare field {name!r}"
                 )
             continue
+        # Bounded here, not only in the formatter, so the raw value never
+        # becomes an attribute of the `LogRecord`, where a second handler (the
+        # health page's ring buffer, a test capture) could read it (#456): a
+        # tag-only field holds a `submitted_tag()`, `route` its template.
+        if name in TAG_ONLY_FIELDS and not is_submitted_tag(value):
+            if _strict:
+                raise SecurityEventFieldError(
+                    f"{event!r} passed {name!r} without submitted_tag()"
+                )
+            continue
+        if name == "route":
+            value = route_for_log(value)
+            if value is None:
+                continue
         clean[name] = value
     return clean
 

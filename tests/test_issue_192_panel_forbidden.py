@@ -202,7 +202,7 @@ def test_a_key_belonging_to_someone_else_is_refused_and_recorded(captured):
     assert record["actor_username"] == "bea"
     # D19's pair: who acted, and whose key it was.
     assert record["user_id"] == 9
-    assert record["route"] == "/admin/keys/4/revoke"
+    assert record["route"] == "/admin/keys/{key_id}/revoke"  # #456: template
     assert record["method"] == "POST"
 
 
@@ -264,7 +264,7 @@ def test_an_oauth_client_belonging_to_someone_else_is_recorded(captured):
     assert record["reason"] == "not_your_client"
     assert record["actor_user_id"] == 5
     assert record["user_id"] == 9
-    assert record["route"] == "/admin/oauth/c-1/delete"
+    assert record["route"] == "/admin/oauth/{client_id}/delete"
 
 
 def test_an_oauth_token_belonging_to_someone_else_is_recorded(captured):
@@ -347,7 +347,7 @@ def test_the_json_api_revoke_records_its_own_ownership_refusal(captured):
     assert record["reason"] == "not_your_key"
     assert record["actor_user_id"] == 5
     assert record["user_id"] == 9
-    assert record["route"] == "/api/keys/4"
+    assert record["route"] == "/api/keys/{key_id}"
     assert record["method"] == "DELETE"
 
 
@@ -532,7 +532,7 @@ def test_a_completed_password_reset_is_recorded_after_its_commit(captured):
     assert record["user_id"] == 2
     assert record["username"] == "bob"
     assert record["client_ip"] == "198.51.100.9"
-    assert record["route"] == "/admin/users/2/reset-password"
+    assert record["route"] == "/admin/users/{user_id}/reset-password"
     # The new password is not a field and has no field to ride in.
     assert "a-long-enough-password" not in repr(record)
 
@@ -624,7 +624,7 @@ def test_an_admin_revoking_another_users_grant_records_both_identities(captured)
     # discard — "already fully revoked" and "revoked two tokens" are different
     # answers to the same click.
     assert record["count"] == 2
-    assert record["route"] == "/admin/oauth/token/3/revoke"
+    assert record["route"] == "/admin/oauth/token/{token_id}/revoke"
 
 
 def test_the_grant_revocation_is_recorded_at_info(captured):
