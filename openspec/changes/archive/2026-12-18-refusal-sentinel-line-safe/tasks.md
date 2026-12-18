@@ -43,12 +43,12 @@ Refs #442 (part A). Read `proposal.md`, `design.md` (D1–D5, L1–L3, review re
 
 ## 4. Gates
 
-- [ ] 4.1 `pytest tests --ignore=tests/integration`, and `make test-integration SCHEMA_TEST_CONTAINER=omcp-it-442 SCHEMA_TEST_PORT=55442`. Every existing golden and fixture unchanged.
-- [ ] 4.2 `openspec-verifier`, then adversarial Codex (`-m gpt-6.3-astra`, read-only). The refusal contract is a mandatory trigger.
-- [ ] 4.3 After deploy: `read_note` on an ordinary note and a refused `read_note` against the live server, checking the text block and the sentinel. Record which tools were called.
+- [x] 4.1 `pytest tests --ignore=tests/integration`, and `make test-integration SCHEMA_TEST_CONTAINER=omcp-it-442 SCHEMA_TEST_PORT=55442`. Every existing golden and fixture unchanged.
+- [x] 4.2 `openspec-verifier`, then adversarial Codex (`-m gpt-6.3-astra`, read-only). The refusal contract is a mandatory trigger.
+- [ ] 4.3 After deploy: `read_note` on an ordinary note and a refused `read_note` against the live server, checking the text block and the sentinel. Record which tools were called. (Done by the supervisor after deploy; result recorded in the PR.)
 
 ## 5. Docs and archive (last commits of the branch)
 
 - [x] 5.1 `docs/architecture/rate-limits.md` ("One caller-visible refusal shape"): the line-safety rule, the escape set and byte identity. `docs/architecture/vault-tools.md`: `read_note`'s JSON text block.
 - [x] 5.2 CLAUDE.md key-decision line. **Deviation:** the release note goes in the GitHub release at tag time, because the repo has no CHANGELOG file.
-- [ ] 5.3 `openspec archive refusal-sentinel-line-safe -y`, at the end only, on instruction.
+- [x] 5.3 `openspec archive refusal-sentinel-line-safe -y`, at the end only, on instruction.
