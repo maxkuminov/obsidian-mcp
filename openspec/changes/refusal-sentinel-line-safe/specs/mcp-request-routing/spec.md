@@ -9,7 +9,7 @@ For each such tool, the text content block sent beside `structuredContent` SHALL
 - `json.loads(text)` SHALL equal `structuredContent`.
 - `structuredContent`, the tool's published output schema, its `tools/list` entry, the `(content, structured)` pair a direct `call_tool` returns, and the SDK's output-model validation SHALL NOT change.
 - The conversion SHALL happen after the tool body and the tool decorator have completed. Usage classification therefore sees the same result object as before.
-- The logged `response_size` SHALL equal the length of the text the client receives.
+- For every usage row whose size is measured from the tool's result (`_response_size`), the logged `response_size` SHALL equal the length of the text the client receives. Coalesced pre-body refusal rows (`rate_limited` and enforced `slot_timeout`) keep their existing contract: the coalescing template records `response_size` 0, which is unchanged.
 - When no field contains a character of `S`, the text block SHALL be byte-identical to its form before this change.
 
 **Excluded.** String-returning tools, whose output FastMCP wraps as `{"result": …}` beside plain prose (31 today), and `read_file`, which returns content blocks. Their text and structured content SHALL be unchanged.
@@ -37,8 +37,13 @@ For each such tool, the text content block sent beside `structuredContent` SHALL
 
 #### Scenario: Logged size matches what the client receives
 
-- **WHEN** `read_note` returns a note whose body holds two U+2028 characters
+- **WHEN** `read_note` returns a note whose body holds two U+2028 characters, and the call's usage row is measured from its result
 - **THEN** the usage row's `response_size` SHALL equal the length of the text block the client received
+
+#### Scenario: A coalesced rate refusal keeps its size contract
+
+- **WHEN** a `read_note` call is refused `rate_limited` before its body runs and recorded through the coalescing template
+- **THEN** its usage row SHALL record `response_size` 0, as before this change
 
 #### Scenario: An ordinary read is byte-identical
 

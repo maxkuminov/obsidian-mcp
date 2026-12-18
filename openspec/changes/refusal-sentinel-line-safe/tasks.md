@@ -30,7 +30,8 @@ Refs #442 (part A). Read `proposal.md`, `design.md` (D1–D5, L1–L3, review re
   - `response_size` equals the client's text length;
   - ordinary byte identity;
   - the `list_files` U+2028 directory negative control (raw text kept, `structuredContent.result` equal to the text);
-  - an invocation counter on the installed `convert_result`, run with `MCP_REJECT_UNKNOWN_ARGUMENTS` both true and false;
+  - an invocation counter on the installed `convert_result`, run with `MCP_REJECT_UNKNOWN_ARGUMENTS` both true and false (false: a subprocess through the real transport and low-level server, the NEL name, decode equality and ordinary-byte identity);
+  - a coalesced rate refusal keeps `response_size` 0: covered, unchanged, by `tests/test_mcp_rate_limits.py::test_the_immediate_row_is_written_from_the_captured_template` (the template is tool-agnostic);
   - a direct `mcp.call_tool` still returns the pair;
   - `LINE_SAFE_JSON_TEXT_TOOLS` equals the registered tools with an output model and no output wrapping.
 - [x] 2.5 `tools/list`: the existing `test_issue_358` oracle (ordered names plus full entries against v3) and the v3 fixture tests pass unchanged.
@@ -38,7 +39,7 @@ Refs #442 (part A). Read `proposal.md`, `design.md` (D1–D5, L1–L3, review re
 ## 3. Refusals carrying canonical paths, end to end
 
 - [x] 3.1 **Deviation:** tested offline below the tool. `open_mutable` proves the canonical path and `_task_refusal` renders it; the full `complete_task` needs the database. A task-tool refusal through a symlinked folder whose target's name holds U+2028: the sentinel is the last `splitlines()` line and decodes to the canonical path.
-- [x] 3.2 **Deviation:** a unit test on `_concurrent_write_refusal`, called exactly as `move_note` calls it; the race is not reproducible offline. A `move_note(rewrite_links=true)` self-rewrite `concurrent_write`: the canonical destination (holding U+2029) is in `path`, with no `destination_path` and no `nothing_written`, and the sentinel is last.
+- [x] 3.2 A `move_note(rewrite_links=true)` self-rewrite `concurrent_write` through the real tool, with the existing offline race injection (`tests/test_write_preconditions_notes.py`): the canonical destination (through an alias, holding U+2029) is in `path`, with no `destination_path` and no `nothing_written`, and the sentinel is last under `split("\n")` and `splitlines()`.
 
 ## 4. Gates
 

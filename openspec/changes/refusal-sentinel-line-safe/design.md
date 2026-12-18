@@ -71,7 +71,7 @@ The output-model validation inside `super()` runs unchanged, a direct `mcp.call_
 
 **Why not `CallToolResult`** (dropped from round 1's options, Codex round 2). Returning one from the registration wrapper changes the shape a direct `call_tool` returns (`tests/test_issue_149_read_note_framing.py:220–225`). It also makes the low-level server skip its normal output validation path. The subclass keeps both.
 
-**Size accounting.** `_response_size` (`tools.py:1317`) measures a model result as `pydantic_core.to_json(result, fallback=str, indent=2)`. It applies `refusals.line_safe_text` to that string, so the logged `response_size` equals the text the client receives. Classification still reads the typed outcome, never the text.
+**Size accounting.** `_response_size` (`tools.py:1317`) measures a model result as `pydantic_core.to_json(result, fallback=str, indent=2)`. It applies `refusals.line_safe_text` to that string, so the logged `response_size` equals the text the client receives. Classification still reads the typed outcome, never the text. Coalesced pre-body refusal rows (`rate_limited`, enforced `slot_timeout`) never pass through `_response_size`: the coalescing template (`tools.py` near :1604) records `response_size=0` by its existing, deliberate contract, which this change leaves alone (Codex implementation round 1, MAJOR, resolved by narrowing the requirement).
 
 **Detecting a bypass.** The end-to-end test wraps the installed subclass's `convert_result` with a counter (monkeypatch on the class) and asserts it ran, besides the exact escaped spelling, decode equality and ordinary-byte identity. An SDK upgrade that stops calling `fn_metadata.convert_result`, or that escapes on its own, therefore still fails the test.
 

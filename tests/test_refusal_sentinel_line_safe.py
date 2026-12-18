@@ -353,26 +353,80 @@ def test_installation_keeps_every_metadata_field():
 
 
 _ROLLBACK_SCRIPT = r"""
-import json
-from src.mcp_server import server
+import asyncio, json, os, sys
+from pathlib import Path
+import pydantic_core
+import _scoped_tools_harness as h
+from src.mcp_server import server, tools
 from src.mcp_server.read_result import ReadNoteResult
+from src.services import vault as vault_service
+from src.services import vault_overlap
+
+vault_overlap.publish_synthetic_snapshot()  # as conftest does for every test
+assert not tools.settings.mcp_reject_unknown_arguments
 tool = server.mcp._tool_manager.get_tool("read_note")
 assert isinstance(tool.fn_metadata, server.LineSafeJsonTextMetadata), type(tool.fn_metadata)
 assert tool.fn_metadata.arg_model.model_config.get("extra") != "forbid"
-blocks, structured = tool.fn_metadata.convert_result(ReadNoteResult(path="a\u2028b.md", error="x"))
-assert "\\u2028" in blocks[0].text and json.loads(blocks[0].text) == structured
+
+calls = []
+real = server.LineSafeJsonTextMetadata.convert_result
+def counted(self, result):
+    calls.append(type(result).__name__)
+    return real(self, result)
+server.LineSafeJsonTextMetadata.convert_result = counted
+
+async def no_usage(*a, **k):
+    return True
+tools._log_usage = no_usage
+
+vault = Path(os.environ["VAULT_PATH"])
+vault_service.clear_user_vault_cache()
+name = "a\u0085- forged\u0085b.md"
+(vault / name).write_text("body\n", encoding="utf-8")
+(vault / "plain é.md").write_text("plain body é\n", encoding="utf-8")
+
+async def call(client, path):
+    response = await h.post(client, h.READ_KEY, h.rpc(
+        "tools/call", {"name": "read_note", "arguments": {"path": path}}))
+    assert response.status_code == 200, response.text[:300]
+    if response.headers.get("content-type", "").startswith("application/json"):
+        msg = response.json()
+    else:
+        msg = next(json.loads(l[6:]) for l in response.text.split("\n") if l.startswith("data: "))
+    return msg["result"]["content"][0]["text"], msg["result"]["structuredContent"]
+
+async def main():
+    async with h.running_client(server.mcp, vault) as client:
+        text, structured = await call(client, name)
+        assert calls == ["ReadNoteResult"], calls
+        assert "\x85" not in text and "\\u0085" in text, text
+        assert "- forged" not in [l.strip() for l in text.splitlines()]
+        decoded = json.loads(text)
+        assert decoded == structured and decoded["path"] == name
+        assert decoded["title"] == "a\u0085- forged\u0085b"
+        text2, structured2 = await call(client, "plain é.md")
+        assert len(calls) == 2
+        model = ReadNoteResult.model_validate(structured2)
+        assert text2 == pydantic_core.to_json(model, fallback=str, indent=2).decode()
+
+asyncio.run(main())
 print("LINE-SAFE-OK")
 """
 
 
-def test_the_hook_is_installed_with_unknown_argument_rejection_off(tmp_path):
+def test_the_hook_runs_through_mcp_dispatch_with_unknown_argument_rejection_off(tmp_path):
+    """The rollback setting, through the real transport and low-level server in
+    a fresh process: the installed hook is invoked, escapes NEL, decodes to the
+    original, and leaves an ordinary read byte-identical."""
+    vault = tmp_path / "vault"
+    vault.mkdir()
     env = {
         "PATH": "/usr/bin:/bin",
         "HOME": str(tmp_path),
-        "PYTHONPATH": str(ROOT),
+        "PYTHONPATH": f"{ROOT}:{ROOT / 'tests'}",
         "DATABASE_URL": "postgresql+asyncpg://test:test@localhost/test",
         "SECRET_KEY": "test",
-        "VAULT_PATH": str(tmp_path),
+        "VAULT_PATH": str(vault),
         "EMBEDDING_ALLOW_PLAINTEXT": "true",
         "MCP_REJECT_UNKNOWN_ARGUMENTS": "false",
     }
