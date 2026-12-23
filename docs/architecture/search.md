@@ -1,6 +1,105 @@
 # Search: vector, keyword, and the settings that are correctness
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching `semantic_search`, `keyword_search`, `find_related`, or any query planner hint. Owner scoping of the read path lives in `vault-roots-and-tenancy.md`.
+> Read before touching `semantic_search`, `keyword_search`, `find_related`, or any query planner hint. Owner scoping of the read path lives in `vault-roots-and-tenancy.md`.
+
+## In short: decisions not to undo
+
+- **The keyword vector is `A(title) || A(aliases) || B(tags) || D(body)`**
+  (#344, #391, migrations 031/035), built by the one builder in
+  `src/services/fts.py` for every writer — a required `tags_bind` that every
+  `src/` writer passes (`fts.tags_text`: each tag plus its `/`-segments,
+  2,048 chars on whole tags) and only 031 passes `None` (AST-pinned) — ranked with `ts_rank_cd(RANK_WEIGHTS, …)` (`{0.02,0.2,0.4,1.0}`, a
+  bound `float4[]`) so one title cover outweighs fifty body covers.
+  `keyword_search` runs the conjunction first (`match: all`) and, when it
+  under-fills the page, a disjunction **derived per config from PostgreSQL's
+  own `websearch_to_tsquery` text** (never the caller's string; an ineligible
+  config keeps its AND form, so the union is a superset by construction)
+  tagged `match: any`, never interleaved. Snippets come from
+  `notes_metadata.body_excerpt` (the first `KEYWORD_EXCERPT_CHARS` of exactly
+  the text the vector was built from, same UPDATE) via a statement over the
+  first `KEYWORD_SNIPPET_ROWS` ids only, every statement of the call in one
+  `REPEATABLE READ, READ ONLY` snapshot; a row whose body part did not match
+  (or held no highlight) shows `head:`, both rendered on one line so a note
+  cannot forge a result row; a pre-031 row has no excerpt until edited or
+  `make rebuild-tsvectors`. 031 re-heads in SQL under the generation lock
+  with the **stored fingerprint's** configs and skips rows already headed
+  (`rehead` is not position-idempotent); its downgrade strips every `A`
+  lexeme. 035 does the same for tags after a read-only size preflight
+  (abort above 1,048,511 bytes, naming ids), all-or-nothing, skipping rows
+  already carrying a `B` lexeme or whose tags yield none; downgrade keeps
+  `{a,d}`. `matched_in` is six `ts_filter` flags → eleven values (`title`,
+  `tags`, `body`, comma-joined, or the first `+` split). **Both move paths re-head under the generation lock with the
+  fingerprint re-read** — the title is inside the vector — and `make deploy`
+  stops the app before a pending migration.
+- **`semantic_search` / `hybrid_search` pages carry `confidence: ok | low`**
+  (#389). One pure rule (`src/services/search_confidence.py`): `low` ⇔
+  `SEARCH_LOW_CONFIDENCE_SIMILARITY > 0` ∧ `keyword_all == 0` (`match: any`
+  is not evidence; semantic passes 0) ∧ the best similarity of the call's
+  candidate set (semantic: first overfetched row; hybrid: max over its
+  50-chunk arm, `HybridResult.top_similarity`; both before rerank and the
+  cap) is none or strictly below it. **Ships at 0 = off** — set a value only
+  after both tools' `confidence` tabulation lines PASS (DEPLOYMENT.md). The
+  token is base budget like `arm_depth` (a displaced boundary row is
+  disclosed by the cap footer, L14); the hint line is kept only when it
+  leaves every row byte-identical. A refusal carries neither; usage rows
+  always record `confidence`, `top_similarity`, `keyword_all`. Bounds:
+  hybrid header 405 / 444 (`rerank=true`), semantic rerank header 199, floor
+  995 (row structure 345 / 367 with #391's `title+tags+body`), last rung
+  `explain omitted`.
+- **The vector index is a `halfvec` expression index** (#283, migration 027),
+  defined once in `src/services/vector_index.py` and excluded from `alembic
+  check` by `include_object`; queries cast to match it and re-rank by
+  full-precision distance. Recall measured 1.00 → 1.00; ~146 MB → 45 MB.
+  Embedding reuses a stored vector only on exact chunk text and a matching
+  model fingerprint, re-verified under the generation lock (#281).
+- **`hybrid_search` is a third search peer, not a primary** (#354). All three
+  search descriptions carry one routing sentence (identifiers →
+  `keyword_search`, paraphrase → `semantic_search`, unsure →
+  `hybrid_search`), none ranks a tool above another, and the instructions'
+  lead names all three. It fuses both arms by RRF over note paths, `score =
+  Σ 1/(k + rank)` with `k = HYBRID_RRF_K` (60, 1–1000, no per-call
+  argument), over **each arm's top 50 only** (`arm_depth:` says when an arm
+  was full); ties by the better arm rank, then path. The query is embedded
+  **before** any statement; both arms then run on one session in one
+  `REPEATABLE READ, READ ONLY` snapshot (keyword arm first, `SET LOCAL
+  enable_indexscan = on` restored after an exact re-run, before the
+  snippets). The arm cores (`keyword_arm_rows`, `semantic_arm_rows`) are
+  extracted from the unchanged `keyword_search` / `semantic_search`
+  services, whose output is byte-identical. An embedding failure returns the
+  keyword arm marked `arms: keyword-only (semantic unavailable: …)` on every
+  return path — **never silently**, never an `error` marker, class name
+  only in the log. Every note-controlled field is a `change_feed.quote`
+  JSON literal before the `"} — ` separator; the bound is on rendered
+  length. Concurrency class `embedding`, sharing the slot with
+  `semantic_search` (`CLASS_MAPPING_VERSION` 5). A search-path change: the
+  eval gate row applies, with the harness arms
+  `scripts.search_eval_arms.hybrid:make_arm` / `make_arm_alt`
+  (membership `keyword_or_semantic`). See [search](search.md),
+  "Hybrid search (#354)".
+- **The reranker is opt-in, all or nothing, and can never fail a search**
+  (#367). `rerank: bool = false` is always in `semantic_search`'s and
+  `hybrid_search`'s schemas; `rerank=false` is byte-identical to the render
+  before it. With `RERANK_URL` empty, `rerank=true` answers
+  `reranked: false (not_configured)` — never a refusal. Otherwise the call's
+  already-fetched candidates (≤ 50 notes, `semantic_candidates` / the first
+  50 fused rows; no second retrieval) go to one Jina-compatible `/v1/rerank`
+  exchange under one `RERANK_TIMEOUT_MS` deadline, and the page is either
+  fully reranked (`reranked: true (candidates: N)`, `rerank_score` after the
+  `"} — ` separator) or the capped unreranked baseline with one closed reason
+  code. `rerank=true` always renders hybrid's quoted-object encoding. A
+  failed startup probe (both document orders) disables reranking with one
+  CRITICAL and **never exits**; a background re-probe re-enables it.
+  `/health` gains `rerank: enabled|disabled|absent` without touching
+  `status` or the 200. The session closes before the hop (no connection held),
+  the call stays in the `embedding` class (no version bump), the trust anchor
+  is `EMBEDDING_CA_FILE`'s with a separate plaintext flag, and the search-eval
+  gate in `CLAUDE.md` applies to any rerank change. Since #402 the documents are
+  the stored embedding input (`embed_prefix` + the stamped formatter; title
+  only for an unknown stamp), every candidate's cosine-best chunk first and
+  then further fetched chunks in distance order (≤ 4 per note, ≤
+  `RERANK_MAX_DOCUMENTS`, default 100), scored per note by the max, and a
+  chunk winner's preview and `§` are that chunk's. See
+  [search](search.md), "Reranking (#367)".
 
 ## Search decisions
 

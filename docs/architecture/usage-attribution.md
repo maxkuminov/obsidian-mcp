@@ -1,6 +1,25 @@
 # Usage attribution
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching `usage_logs`, `_log_usage`, or the actor columns on `transfer_tokens`.
+> Read before touching `usage_logs`, `_log_usage`, or the actor columns on `transfer_tokens`.
+
+## In short: decisions not to undo
+
+- **Tool-body outcomes are typed internally.** Only the terminal `BodyOutcome`
+  (or `ReadNoteResult` private outcome) drives usage classification; never
+  infer failure from prose or a note's forged `MCP-REFUSAL` text. Partial writes
+  retain publication uncertainty and cannot claim `nothing_written`. Body
+  refusals remain executed work; shadow pressure cannot replace their actual
+  outcome.
+- **Bookkeeping writes commit asynchronously; credential writes never do**
+  (#279). `SET LOCAL synchronous_commit = off` is issued in exactly three
+  places — the `api_keys.last_used_at` UPDATE (itself skipped when the stamp
+  is < 60 s old), `_insert_usage`, and quota admission — so a Postgres crash
+  can lose up to ~600 ms of usage rows or quota increments (L1/L2, the latter
+  undercounting in the caller's favour). Token rotation/revocation, code
+  exchange and transfer-token writes stay synchronous; an AST test pins the
+  allow-list. The async commits were sized for PGDATA on a spinning disk
+  (~40–100 ms per fsync'd commit); since 2026-09-23 the reference deployment's
+  PGDATA is on NVMe (~2.5 ms), so they now matter far less, but they stay.
 
 ## Usage attribution is denormalised, because the credential can be deleted
 

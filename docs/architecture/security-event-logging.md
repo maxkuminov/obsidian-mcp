@@ -8,6 +8,24 @@ The short version: **one configuration applied after the SDK has had its way,
 one allow-list of fields, one allowance check per record, one redaction
 function per field family.** Everything below is why each of those is one and not several.
 
+## In short: decisions not to undo
+
+- **No caller text in OAuth security records or uvicorn targets** (#456).
+  `client_id_submitted` / `client_name_submitted` hold only
+  `logging_setup.submitted_tag()` (`tag:<8 hex HMAC-SHA256 under a
+  SECRET_KEY-derived key>/<hex|b64url|text>/<len>`, `empty/0`); `emit` and the
+  formatter drop anything else (strict raises), and the field-allowlist AST
+  sweep checks provenance in both `emit` keywords and literal `extra=`. Keyed
+  so a log reader cannot test a password guess offline (online comparison
+  through a submitted guess is accepted, L8); a `SECRET_KEY` rotation breaks
+  tag correlation (`python -m scripts.log_tag` computes one). `route` is the
+  template of the effective route matched (`register_route_templates`, from
+  FastAPI's `iter_route_contexts`, never a hand list) or `{unrouted}`.
+  `AccessLogQueryFilter` cuts every uvicorn access and WebSocket-handshake
+  target at its first `?`; the raw path stays (no route carries a secret in a
+  path). DCR refuses a non-UTF-8 `client_name` / redirect URI before the
+  database. `username_submitted` stays verbatim (64) pending a decision.
+
 ## The SDK wins the import race, so the fix has to run late
 
 `src/main.py` imports `src.mcp_server.server`, whose module-level

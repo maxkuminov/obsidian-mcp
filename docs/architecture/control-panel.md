@@ -1,6 +1,66 @@
 # Control panel
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching panel templates, flash messages, the admin guards, or the Danger zone.
+> Read before touching panel templates, flash messages, the admin guards, or the Danger zone.
+
+## In short: decisions not to undo
+
+- Panel/OAuth passwords: direct `bcrypt` (`$2b$`, cost 12); both hash and verify truncate the UTF-8 encoding at 72 bytes and reject NUL bytes — passlib's historical semantics — so existing hashes stay valid; don't "fix" the truncation.
+- **The panel login has a per-account failed-login budget** (10 / 15 min,
+  `PANEL_LOGIN_FAILURE_*`), additive to the 5/min address limit. It is an
+  exact in-process map keyed by `users.id`, consulted *before*
+  `verify_password`, counts only failures against an existing row (an unknown
+  username gets no account budget), and refuses with a response that is
+  content-identical to an ordinary failed login — not a 429, not a lockout;
+  the window expires on its own. The new timing signal (attempt 11 skips
+  bcrypt) is an accepted limitation.
+- **Native OIDC is federated panel login onto existing accounts, linked by an
+  admin and pinned to `(iss, sub)`** (#414, #415, #416, migration 037). Off by
+  default; off, every page and `/authorize` is byte-identical
+  (`tests/golden/oidc_off/`) and the link routes 404. The server stays the MCP
+  OAuth server — OIDC only mints the panel session (via the one guarded
+  `start_session`), which also covers consent. `oidc.exchange()` returns
+  `VerifiedIdentity` claims, never a user id, and **never refuses on email**
+  (non-string/> 254 → `None`; `email_verified` only the JSON `true`).
+  `oidc_links.resolve`: a row bound to `(iss, sub)` wins and email is not
+  read; only otherwise an exact normalized (ASCII-only lower-casing, no
+  IDN folding) verified email matching a pending expectation under the same
+  issuer, < 7 days old (`PENDING_DAYS`, a constant), binds — once.
+  `prepare_login` (account guard, `FOR UPDATE` + `populate_existing`, every
+  check re-run, no commit) then `start_session(expected_session_version=…)`
+  commit bind + `last_login_at` + session together; a refused mint leaves no
+  binding. No provisioning, no group→admin mapping, no SSO bootstrap
+  (`/admin/register` 404 under OIDC), no provider tokens kept, one issuer;
+  every refusal is one page (reason only in `panel_oidc_refused`, never a
+  user id). Admin actions `POST /admin/users/{id}/oidc/{expect,bind,unlink}`:
+  `_lock_admin_guard`, **immediately** `_actor_still_privileged`, then the
+  target; a bound row is never re-pointed (unlink first); unlink revokes the
+  user's sessions. **D15:** while `LOCAL_LOGIN_ENABLED=false`, unlink,
+  demote, deactivate, soft and permanent delete refuse a result with zero
+  active admins bound under the configured issuer (inside the guard, after
+  the actor re-check; `tests/test_oidc_mutation_sites.py` pins the writer
+  allow-list), self-unlink is refused, and the lifespan logs one CRITICAL
+  (never a refusal) when none exists. Provider profile: same-host HTTPS
+  endpoints, RS256/PS256/ES256 ∩ discovery, `client_secret_basic|post`,
+  optional group, RFC 9207 `iss` required when advertised, zero clock leeway,
+  per-login discovery/JWKS (no cache). `OIDC_SUBJECT_USER_IDS` is **retired**
+  and refuses startup; its message names the docs heading "Upgrading from
+  OIDC_SUBJECT_USER_IDS" — change both together. See
+  [native OIDC](../native-oidc.md) and
+  [control panel](control-panel.md).
+- **The panel has a nonce-based CSP** (#195). No inline `on*=` handlers and no
+  `javascript:` URLs — a control is a `data-*` attribute plus a delegated
+  listener in `panel.js`; every `<script>`/`<style>` carries
+  `nonce="{{ csp_nonce }}"`; confirm buttons are `type="button"` and fail
+  closed. No inline `style=` anywhere (#289): `style-src-attr 'none'`, dynamic
+  presentation through `el.style.*` or classes, SVG colours via classes, no
+  `!important`; `_utilities.html` is generated. The consent page's
+  `form-action` is `'self' https: http://localhost:* http://127.0.0.1:*` by
+  owner decision (multi-hop OAuth callbacks; the two loopback sources since
+  #357 for native RFC 8252 callbacks). Scope is a marker set by the context
+  processor on the four panel/auth/consent template instances — not a path, so
+  transfer pages and `/docs` are untouched. `PANEL_CSP=report-only|off` is the
+  rollback (recreate, no rebuild). htmx is deliberately absent: its `hx-*`
+  attributes are a nonce-bypass gadget.
 
 ## The panel CSP, and vendored assets
 
