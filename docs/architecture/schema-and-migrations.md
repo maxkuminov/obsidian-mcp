@@ -4,6 +4,9 @@
 
 ## In short: decisions not to undo
 
+- **A new column, CHECK or index on `note_tasks` must be added to migration
+  032's `LATER_*` allow-lists**, or a stamp-back re-run of 032 refuses it. See
+  "032's allow-list" below.
 - **Internal hops have one transport policy each** (#184, #185). Database TLS
   is `DATABASE_SSL_MODE` only (default `prefer`; a TLS key in `DATABASE_URL`
   or any `PGSSL*` variable is refused); strict modes are an explicit
@@ -13,9 +16,7 @@
   and every embedding HTTP client comes from `embedding_http_client`
   (`trust_env=False`, no redirects). The optional reranker (#367) is a third
   hop under the same policy: `RERANK_URL` judged by the same parser with its
-  own `RERANK_ALLOW_PLAINTEXT`, every client from `rerank_http_client`. See
-  [schema and migrations](schema-and-migrations.md) and
-  [indexing and embeddings](indexing-and-embeddings.md).
+  own `RERANK_ALLOW_PLAINTEXT`, every client from `rerank_http_client`. See [indexing and embeddings](indexing-and-embeddings.md).
 - **The app is never the PostgreSQL superuser** (#324). The lifespan reads
   `rolsuper` for `current_user` after the transport assertion and exits
   unless `DATABASE_ALLOW_SUPERUSER=true` — every deployment, by owner

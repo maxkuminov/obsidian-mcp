@@ -72,10 +72,10 @@
   JSON literal before the `"} — ` separator; the bound is on rendered
   length. Concurrency class `embedding`, sharing the slot with
   `semantic_search` (`CLASS_MAPPING_VERSION` 5). A search-path change: the
-  eval gate row applies, with the harness arms
+  search-eval gate in `CLAUDE.md` applies, with the harness arms
   `scripts.search_eval_arms.hybrid:make_arm` / `make_arm_alt`
-  (membership `keyword_or_semantic`). See [search](search.md),
-  "Hybrid search (#354)".
+  (membership `keyword_or_semantic`). See
+  "Hybrid search (#354)" below.
 - **The reranker is opt-in, all or nothing, and can never fail a search**
   (#367). `rerank: bool = false` is always in `semantic_search`'s and
   `hybrid_search`'s schemas; `rerank=false` is byte-identical to the render
@@ -99,7 +99,7 @@
   then further fetched chunks in distance order (≤ 4 per note, ≤
   `RERANK_MAX_DOCUMENTS`, default 100), scored per note by the max, and a
   chunk winner's preview and `§` are that chunk's. See
-  [search](search.md), "Reranking (#367)".
+  "Reranking (#367)" below.
 
 ## Search decisions
 

@@ -67,7 +67,7 @@ nothing to slow it and nothing to tell it to stop.
   keys, counted under `FOR UPDATE` on the `users` row; admins exempt, nothing
   revoked. Refusal event `key_creation_throttled`, subject = the exact
   account identity, never the address. The rules live in
-  `src/services/api_keys.py` — see [rate limits](rate-limits.md).
+  `src/services/api_keys.py`.
 - **Concurrency admission has four modes — `off | shadow | queue | enforce` —
   and defaults to `shadow`** (#261, #188): observe, never wait or refuse.
   `queue` waits like `enforce` but admits with an `overrun` mark where enforce
@@ -81,8 +81,7 @@ nothing to slow it and nothing to tell it to stop.
   held through telemetry (early release lost audit rows). A concurrency
   refusal consumes no quota, but the rate tokens already spent stay spent.
   The pool budget leaves four shared connections of headroom, not a
-  reservation. See [rate limits](rate-limits.md) before
-  changing settings.
+  reservation. Read the sections below before changing settings.
 - **The `/mcp` body-memory budget is always on** (#322): no shadow mode, no
   off switch, every concurrency mode. Each authenticated POST (GET/DELETE
   bypass) reserves its declared `Content-Length` — the full 61 MiB
@@ -722,8 +721,7 @@ A proxy cannot condition on the **response status**, so a `ratelimit`
 middleware on `obsidian-mcp-api-rtr` would have to throttle *authenticated*
 agents in order to bound *unauthenticated* probing — and `/transfer/*`,
 `/health` and `/.well-known` share that router. On top of that the host's
-Traefik static configuration is outside this repo (`CLAUDE.md`, "Public repo —
-host paths live outside the tree"), so a control expressed there would not be
+Traefik static configuration is outside this repo (`CLAUDE.md`, "Hard limits"), so a control expressed there would not be
 reproducible from the tree. The `docker-compose.yml` labels are unchanged, with
 a comment there recording the decision.
 

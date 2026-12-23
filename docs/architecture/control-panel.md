@@ -46,7 +46,7 @@
   and refuses startup; its message names the docs heading "Upgrading from
   OIDC_SUBJECT_USER_IDS" — change both together. See
   [native OIDC](../native-oidc.md) and
-  [control panel](control-panel.md).
+  this note.
 - **The panel has a nonce-based CSP** (#195). No inline `on*=` handlers and no
   `javascript:` URLs — a control is a `data-*` attribute plus a delegated
   listener in `panel.js`; every `<script>`/`<style>` carries

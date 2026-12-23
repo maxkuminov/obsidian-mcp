@@ -13,8 +13,7 @@
   multi-user caller** — the lifespan publishes synchronously before serving.
   A bind-mount *graft* is undetected **by decision** (L1/L2, owner-accepted
   2026-09-21, #262: never mount one tenant's directory inside another's root)
-  and the consequence is cross-tenant read/overwrite/delete — see
-  [vault roots and tenancy](vault-roots-and-tenancy.md).
+  and the consequence is cross-tenant read/overwrite/delete.
 - `MCP_SANDBOX_MODE=true` is a registry-eval-only switch: lifespan skips `_check_embedding_dim` and the indexer, and `APIKeyMiddleware` bypasses auth on `/mcp/*`. Lets Glama's sandbox build the image and validate MCP introspection without external deps. Never enable in production — tools register but cannot run.
 
 ## The vault assignment is the admission gate for every tool

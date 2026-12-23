@@ -100,8 +100,7 @@
   emptying in the panel: a single-use, 15-minute, in-process permission
   (`src/services/empty_prune.py`) taken by the scope's next pass either way.
   The provenance discard is the stated exception. A wrong but non-empty
-  mount is not detected (L1) — see
-  [indexing and embeddings](indexing-and-embeddings.md).
+  mount is not detected (L1).
 - **Sync-conflict copies can be left out of the index, opt-in** (#392,
   no migration). `INDEX_EXCLUDE_CONFLICT_FILES` (default false,
   deployment-wide) matches a **basename** against the six source-cited
@@ -115,8 +114,7 @@
   nothing for a row-less copy. The files stay readable and writable by
   path. `create_note` and a successful `move_note` onto such a name append
   one notice line, byte-identical when off. See
-  [indexing and embeddings](indexing-and-embeddings.md),
-  "Excluded sync-conflict copies (#392)".
+  "Excluded sync-conflict copies (#392)" below.
 - Wikilink graph extracted from note bodies into `note_links`; resolved at index time with same-folder-first preference
 - **Task rows are derived state keyed by note id** (#350, migration 032).
   `note_tasks` has no path and no owner column — both come from the
@@ -124,15 +122,14 @@
   under another tenant than its note — and is written by the index
   pass, right after the link rebuild, for the same changed list, from the
   scan's buffered bodies (`src/services/tasks.py`, fence-aware, the #218
-  rule), and since #428 also by the task tools' write-time refresh (next
-  bullet), never by any other writer. Extraction version 4 is the backfill (no re-embed). **A
+  rule), and since #428 also by the task tools' write-time refresh (see
+  "The write-time task refresh (#428)" below), never by any other writer. Extraction version 4 is the backfill (no re-embed). **A
   task-derivation failure is isolated to that note's task rows**: per-note
   savepoint, one retry, then `tasks_failed` — never the quarantine, never a
   skip, never a pass failure. `list_tasks` always reports the not-yet-scanned
   (`extraction_version < 4`), could-not-be-indexed and capped counts, each
   even at zero; its cursor carries an owner discriminator and a filters
-  digest, never an id. See [indexing and embeddings](indexing-and-embeddings.md)
-  and [vault tools](vault-tools.md).
+  digest, never an id. See [vault tools](vault-tools.md).
 - **The change feed is `note_events`, written at the moment the server
   knows** (#351, migration 033). Tools write attributed events (actor label,
   exact principal, tool) after their confirmed publication; the index pass

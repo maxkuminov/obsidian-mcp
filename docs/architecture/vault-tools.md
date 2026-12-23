@@ -4,6 +4,9 @@
 
 ## In short: decisions not to undo
 
+- **A change to the heading scan, or to where a section's body begins, bumps
+  `CHUNKING_VERSION`.** Otherwise every stored section number silently names
+  the wrong section. See "Section addressing" below.
 - Vault mounted read-write at /obsidian in container
 - **A published file's permissions come from a rule, never a fixed mode**
   (#447; owner, in his words: "keep a note's existing permissions on edit").
@@ -23,11 +26,11 @@
   the `expected=` comparison (a difference is `concurrent_write`), so the
   compare-to-rename window is unchanged. New folders get `mkdirat` 0o777
   only under a default ACL, else 0o755; `.transfer-tmp` stays 0700. See
-  [vault tools](vault-tools.md), "Published file
-  permissions (#447)".
+  "Published file
+  permissions (#447)" below.
 - Read responses are capped in characters (`MAX_READ_RESPONSE_CHARS`, default
   40,000) independently of the byte caps on disk I/O — see "Three kinds of size cap"
-  in [vault tools](vault-tools.md). Tool output is model
+  in this note. Tool output is model
   input; the server must bound it.
 - **Every tool publishes a `title` and all four `ToolAnnotations` hints
   explicitly** (#343). Nineteen read tools are read-only/idempotent/closed;
@@ -41,7 +44,7 @@
   `expected_hash` as optional. No description exceeds 4,000 characters on the
   wire (the raw docstring is what ships); the four long ones lead with their
   contract and the reasoning moved to the vault-tools note. See
-  [vault tools](vault-tools.md), "Tool metadata".
+  "Tool metadata" below.
   **`tools/list` is scoped by the presented credential** (#358): an OAuth
   grant without `readwrite` lists 20 — the full list minus
   `tool_permissions.WRITE_REQUIRED_TOOLS` (thirteen names), the one literal that also drives
@@ -95,8 +98,8 @@
   `TASKS_RULE_TAGS`, `TASKS_GLOBAL_FILTER`) refuses boot, init container
   included. 032 skips
   exactly 039's marked units by an allow-list a future `note_tasks` revision
-  must extend on purpose. See [vault tools](vault-tools.md),
-  "Task tools (#428)", and [indexing and embeddings](indexing-and-embeddings.md).
+  must extend on purpose. See
+  "Task tools (#428)" below, and [indexing and embeddings](indexing-and-embeddings.md).
 - **A checkbox is not a task; the task rule says which are** (#434,
   migration 040). Per owner scope: `all` (every checkbox — **the default,
   byte-identical to v1.3.0**, cursors included), `fields` (a date,
@@ -117,8 +120,8 @@
   dry run or publish. The rule never blocks a write; `add_task` /
   `update_task` state a non-task. The cursor digest carries the rule only
   when one applies. 039 skips exactly 040's marked units (its own
-  allow-list). See [vault tools](vault-tools.md),
-  "The task rule (#434)".
+  allow-list). See
+  "The task rule (#434)" below.
 - **`move_task` writes the destination first and the source only after
   re-checking it** (#430, no migration). It moves one **top-level, unquoted**
   task with its whole continuation block, byte for byte (only line endings
@@ -142,8 +145,9 @@
   Two refreshes per move, never two row locks at once; one write token.
   **L17**: an outside save of an older destination between the re-check and
   the source rename (or after the move) can still lose the task — stated,
-  not solved. See [vault tools](vault-tools.md), "Moving a
-  task (#430)".
+  not solved. See
+  "Moving a
+  task (#430)" below.
 
 ## The tool list
 
