@@ -1,6 +1,164 @@
 # Indexing and embeddings
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching the indexer, the embed pass, the tsvector writers, or the panel actions that pause them.
+> Read before touching the indexer, the embed pass, the tsvector writers, or the panel actions that pause them.
+
+## In short: decisions not to undo
+
+- **A TEI server must prove its identity before it gets a vector request**
+  (#425). `/embed` has no model field, so `verify_tei_server` compares `GET
+  /info` with `TEI_EMBEDDING_MODEL` (exact) and `TEI_EMBED_BATCH_SIZE`, in one
+  5 s `wait_for` (a phase timeout cannot bound a trickling body). The process
+  exits only on a proven mismatch; a vector is requested only after a match.
+  Unreachable or unusable answers serve with embedding withheld, re-checked at
+  most every 30 s (a late mismatch never exits). The optional secret
+  `TEI_API_KEY` (#426) goes as a per-request bearer on `/embed`, `/info` and
+  the panel `/health` only (`_tei_auth_headers`, never a client default; unset
+  sends the pre-#426 requests), is never shown, and a 401/403 is inconclusive,
+  never a mismatch, with a reason naming the setting.
+- **The indexer trusts `(size, mtime_ns, ctime_ns, inode)` and runs off the
+  loop** (#278, #282). The scan runs in `asyncio.to_thread`, ahead of the
+  generation lock (C1–C8 in `indexing-and-embeddings.md`); an unchanged stat
+  skips the read. Stats inside the 2 s racy window of read start are not
+  recorded. A full-hash pass runs at process start, every
+  `INDEX_FULL_HASH_INTERVAL_HOURS` (24) and on panel Reindex, and the scope
+  stays due until one commits with no read failure — so an edit that keeps all
+  four stat fields is found within that interval (perf-L3).
+  `INDEX_STAT_SHORTCUT=false` for network/FUSE/FAT vault mounts.
+- **Indexer failure is counted and reaches `/health`; HTTP stays 200** (#308).
+  `src/services/indexer_health.py` holds per-scope consecutive index/embed
+  failures and incomplete re-derives, a tick-level enumeration counter and
+  "task not running", updated from **every** entrypoint (startup, periodic in
+  both modes, panel Reindex). Any counter at `INDEXER_DEGRADED_AFTER_FAILURES`
+  (3), a dead task or a quarantined note makes `/health` `status: "degraded"`
+  — counts only, no path/error/user id — and logs one CRITICAL, re-armed on
+  reset. Never turn it into a non-200: `/health` is the liveness probe, and a
+  restart cannot fix vault content. In single-user mode an index failure no
+  longer skips the embed stage, and `cleanup_expired_tokens` runs in the
+  tick's `finally`. A note whose own write fails with SQLSTATE class 22 or
+  54000 (move, upsert row, keyword vector at the floor, links) is
+  **quarantined**: the attempt rolls back, the pass re-runs without it (≤
+  `INDEXER_QUARANTINE_RETRIES_PER_TICK`, 5), and while its hash is unchanged
+  it is absent from the index — row deleted, never served stale — without
+  being a read failure or failing the pass. In-process; the full keyword
+  rebuild is excluded and stays atomic.
+- **Re-derive progress is per row** (#311, migration 030).
+  `notes_metadata.derived_under` is a digest of the root facts a re-deriving
+  pass observed, bound to the row's path, hash and extraction version; only
+  the re-derive tail writes it non-NULL, for rows it fully derived, and any
+  writer that mutates a row's extracted link state without changing those
+  fields (`move_note`, the move branch, the link backfill) clears it. A
+  repeated re-derive rewrites only rows not derived under the current root;
+  the stamp records only when an in-transaction re-read finds every surviving
+  row current, after re-resolving every link target. A skip (including an
+  unlisted directory) withholds only over a row that is not current.
+- **Chunks are heading-aware, and the chunking format is per note, not in
+  the fingerprint** (#355, #367, migration 034). `chunk_note_bounded` splits
+  at ATX headings with `vault._scan_headings` itself (each heading's own text;
+  heading lines excluded; a headings-only note falls back to whole-body
+  chunking), so a chunk's
+  `section_ordinal` is the `#N` `read_note(section=…)` resolves. The provider
+  input is `embed_prefix + "\n\n" + chunk_text` (`Title > H > H`, tags line
+  if ≤ 300 chars); `chunk_text` stays un-prefixed. `certify_embedded` stamps that version and
+  `embedded_input_digest`; the upsert clears certification on a changed
+  title/tags and the full-hash pass re-checks the digest. A version change
+  re-selects notes through the backlog (budgeted in **every** mode, after
+  real edits) under `IS DISTINCT FROM CHUNKING_VERSION`, never `<`/`>`;
+  vector responses carry `index_transition: N …` while the caller's scope
+  has notes **holding vectors** of another generation (the query is echoed
+  as one escaped line), and `/health` only `indexer.rechunk:
+  in_progress|complete`, never a number. Rows print `§ "<path>" (#N)` /
+  `§ (top of note)`, withheld on stale and pre-034 rows; previews are one
+  line from the uncut chunk. Every embedding call passes `kind=query|
+  document`; `EMBEDDING_QUERY_INSTRUCTION` is queries-only and outside the
+  stored fingerprint (in the logged retrieval fingerprint). A heading-scan
+  change bumps `CHUNKING_VERSION`.
+- **No chunk is shorter than the minimum; `CHUNKING_VERSION` is 2** (#390,
+  no migration). `CHUNK_MIN_CHARS = 200` and the 200-char boundary lookback
+  are **constants** in `embeddings.py` (never settings or fingerprint fields;
+  changing one is a version bump); the effective minimum is
+  `min(200, W // 2)`, `W = CHUNK_SIZE × 4`. Every length is `clen` (ASCII
+  whitespace runs collapsed, stripped; `CLEN_SQL` is its tested SQL twin);
+  stored `chunk_text` is the raw, unstripped window. Short sections group
+  forward (a short tail backward; a sole short group stands alone only in a
+  whole-short note, else the whole body is one group at 0); a group is its
+  contiguous cleaned span, inner heading lines included, then windowed at a
+  line/word start within the lookback, cuts admissible only at `clen ≥ m`,
+  the last two windows re-balanced, overlap starts never past the cut. The
+  locator is the **deepest** `#N` whose `read_note` body contains the chunk.
+  The provider input collapses whitespace runs > 8 (`EMBEDDED_TEXT_FORMATTERS`,
+  frozen per version, never edited; a prefix/separator change clears it);
+  reuse needs the stamp to be a key, equal prefixes and
+  `fmt[stamp](stored) == fmt[current](new)`. The embed completion line reads
+  `(S submitted, R reused)`; the harness's `chunk_lengths.under_min` must be
+  0.
+- **A pass does not prune what it could not see** (#309). Rows at or beneath
+  a directory the walk could not list (or type) are neither pruned nor
+  move-paired, and the run is recorded `walk incomplete` (failed); under a
+  re-derive it withholds the stamp only over a row not yet re-derived (#311). An
+  unlistable root, or an empty root over an existing index, raises
+  `IndexIndeterminate` with nothing deleted — unless an admin confirmed the
+  emptying in the panel: a single-use, 15-minute, in-process permission
+  (`src/services/empty_prune.py`) taken by the scope's next pass either way.
+  The provenance discard is the stated exception. A wrong but non-empty
+  mount is not detected (L1).
+- **Sync-conflict copies can be left out of the index, opt-in** (#392,
+  no migration). `INDEX_EXCLUDE_CONFLICT_FILES` (default false,
+  deployment-wide) matches a **basename** against the six source-cited
+  patterns in `src/services/conflict_copies.py`. The match is strict: a
+  literal marker plus a full timestamp right before `.md`. An exact-match
+  title is excluded too (L1). It is a third not-indexable reason, decided
+  at the scan before any stat or read: seen (never a move source), never
+  upserted or a move destination, any row pruned with cascades, and never
+  a skip, a pass failure, a `walk incomplete`, or a `/health` change. The
+  feed records `deleted reason=not_indexable` (CHECK-fixed reasons), and
+  nothing for a row-less copy. The files stay readable and writable by
+  path. `create_note` and a successful `move_note` onto such a name append
+  one notice line, byte-identical when off. See
+  "Excluded sync-conflict copies (#392)" below.
+- Wikilink graph extracted from note bodies into `note_links`; resolved at index time with same-folder-first preference
+- **Task rows are derived state keyed by note id** (#350, migration 032).
+  `note_tasks` has no path and no owner column — both come from the
+  `notes_metadata` join, so a task cannot outlive, precede or be listed
+  under another tenant than its note — and is written by the index
+  pass, right after the link rebuild, for the same changed list, from the
+  scan's buffered bodies (`src/services/tasks.py`, fence-aware, the #218
+  rule), and since #428 also by the task tools' write-time refresh (see
+  "The write-time task refresh (#428)" below), never by any other writer. Extraction version 4 is the backfill (no re-embed). **A
+  task-derivation failure is isolated to that note's task rows**: per-note
+  savepoint, one retry, then `tasks_failed` — never the quarantine, never a
+  skip, never a pass failure. `list_tasks` always reports the not-yet-scanned
+  (`extraction_version < 4`), could-not-be-indexed and capped counts, each
+  even at zero; its cursor carries an owner discriminator and a filters
+  digest, never an id. See [vault tools](vault-tools.md).
+- **The change feed is `note_events`, written at the moment the server
+  knows** (#351, migration 033). Tools write attributed events (actor label,
+  exact principal, tool) after their confirmed publication; the index pass
+  writes only what it discovers, unattributed (`human/sync`), as its
+  attempt's **final statement**, and suppresses its own line when the latest
+  MCP event at the path already says the same (same canonical hash, same
+  delete reason, or the same move latest at *both* endpoints). Every insert
+  goes through `change_feed.append_events`, which assigns a **per-scope
+  `seq` under the scope's two-key advisory lock held to commit** — so an
+  `ev:<seq>` cursor is exact (nothing committed later can sit at or below a
+  returned `next_since`) and reveals no other tenant's volume; the feed lock
+  is the last lock a transaction takes. **No foreign keys** on the three
+  feed tables (an FK to `users` reopens the permanent-deletion deadlock);
+  `delete_user` purges the scope explicitly, feed lock last. `move_note`'s
+  event is in its metadata transaction (all or nothing; a failure leaves the
+  move for the pass to record `human/sync`); file-only tools append after
+  publishing, bound to the root they ran under (re-checked under the lock,
+  `change_feed_root_changed`), and never change a tool's result. One
+  canonical note hash (`src/services/note_hash.py`) serves the indexer and
+  every event. A first pass over an empty scope is one `reset`, a provenance
+  discard purges the scope and appends `reset`, a pass itemises at most
+  `CHANGE_FEED_MAX_EVENTS_PER_PASS` and a failed pass append leaves a durable
+  `note_event_gaps` row (a `gap` line later) — the feed never fails a pass.
+  Retention (age, per-scope cap that always applies, newest kept, watermark
+  for `history_truncated`) runs in the tick's `finally`.
+  `notes_metadata.content_changed_at` moves **only** in the upsert, only on a
+  hash change (`now()`, not mtime); `get_recent` / `list_notes` gain
+  `since`/`until`/`order_by`/`cursor` with keyset paging, and a call using
+  none of them is byte-identical.
 
 ## Embedding providers
 - `EMBEDDING_PROVIDER=ollama` (default) — uses `OLLAMA_URL` and

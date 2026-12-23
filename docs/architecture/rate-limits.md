@@ -1,6 +1,6 @@
 # Rate limits: principals, buckets, and the shape of a refusal
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching
+> Read before touching
 > `src/services/rate_limits.py`, `src/services/refusals.py`, the failed-auth
 > budget in `src/mcp_server/auth.py`, the gate order in `_tracked`
 > (`src/mcp_server/tools.py`), or any `MCP_RATE_LIMIT_*` /
@@ -25,6 +25,89 @@ The consumer of this server is an **agent**, and a retry-storming or
 prompt-injected agent is an ordinary input for this product. A single
 credential could loop on `delete_note` or `read_note` at wire speed with
 nothing to slow it and nothing to tell it to stop.
+
+## In short: decisions not to undo
+
+- **`/mcp` rate control is in-process, and `--workers 1` is part of the
+  contract.** Two per-principal token buckets in `_tracked` (general 600/min
+  burst 120; write 120/min burst 30 on the twelve vault-mutating tools *and*
+  `PUT /transfer/upload`, charged to the principal that **minted** the
+  capability) plus a per-address budget on failed `/mcp` authentication. The
+  principal is `("api_key", id)` or `("oauth", grant_id)` — the **grant**, so a
+  refresh does not mint a fresh allowance. State is in the worker's memory and
+  deliberately not persisted; a second uvicorn worker multiplies every rate by
+  the worker count.
+- **The buckets are the first gates; the daily quota stays the last pre-body
+  gate.** Nothing durable is consumed by a call that does not run — a
+  rate-refused call spends no `quota_counters` slot. Every refusal raised
+  inside `_tracked` ends with one parseable line,
+  `MCP-REFUSAL {"code":…,"retry_after_seconds":…}`, carried identically into a
+  structured tool's error field, and **line-safe** (#442 part A: U+0085,
+  U+2028/2029, DEL/C1 and surrogates written `\uXXXX`, ordinary payloads
+  byte-identical; `read_note`'s JSON text block likewise, via
+  `LineSafeJsonTextMetadata`; prose is not escaped); the transport 429s (failed-auth budget,
+  transfer redemption) are deliberately outside that contract. `rate_limited` and enforced `slot_timeout`
+  rows are coalesced — a row stands for `1 + suppressed` refusals.
+- **New API keys get `DEFAULT_DAILY_REQUEST_LIMIT` (5,000); existing keys are
+  grandfathered** — applied in application code, never as a column default.
+  A blank panel field or an omitted JSON field gets the default; **only an
+  administrator creates or restores an unlimited key**, by the panel's
+  admin-only Unlimited box or an explicit JSON `null` (a non-admin's is a 403 /
+  flash plus `panel_forbidden` `unlimited_requires_admin`); a blank edit is an
+  error; and with the default null a create must name its limit (#323). OAuth
+  grants (#327), pre-existing NULL-limit keys and admin-made unlimited keys
+  therefore have **velocity bounds only**, owner-accepted.
+- **Key creation is one budget across both routes, plus a stock cap** (#323).
+  `POST /api/keys` and `POST /admin/keys/create` charge one in-process
+  `try_charge_key_creation` with two counters that must both admit — exact
+  account (10/h) and trusted address (20/h) — charged last, after validation,
+  the unlimited rule and the cap, so a refused request spends nothing.
+  slowapi cannot share a bucket across two routes, which is why it is not
+  slowapi. A non-admin holds at most `KEY_MAX_ACTIVE_PER_ACCOUNT` (25) active
+  keys, counted under `FOR UPDATE` on the `users` row; admins exempt, nothing
+  revoked. Refusal event `key_creation_throttled`, subject = the exact
+  account identity, never the address. The rules live in
+  `src/services/api_keys.py`.
+- **Concurrency admission has four modes — `off | shadow | queue | enforce` —
+  and defaults to `shadow`** (#261, #188): observe, never wait or refuse.
+  `queue` waits like `enforce` but admits with an `overrun` mark where enforce
+  would refuse. Promotion is shadow → queue → enforce by a one-line `.env`
+  edit, each step gated by `make concurrency-report TARGET=…` PASS over
+  covered, single-epoch evidence (migration 028's counters and run
+  watermark); never automatic. Transport admission (request envelope, auth
+  permit) waits on one bounded deadline and is disconnect-aware — every body
+  message it consumes is replayed intact, under a process-wide replay budget.
+  Tool admission follows argument checks and precedes quota; leases remain
+  held through telemetry (early release lost audit rows). A concurrency
+  refusal consumes no quota, but the rate tokens already spent stay spent.
+  The pool budget leaves four shared connections of headroom, not a
+  reservation. Read the sections below before changing settings.
+- **The `/mcp` body-memory budget is always on** (#322): no shadow mode, no
+  off switch, every concurrency mode. Each authenticated POST (GET/DELETE
+  bypass) reserves its declared `Content-Length` — the full 61 MiB
+  per-request limit when unknown — after auth and before the app reads a
+  byte, against the process's own cgroup limit × 0.5 ÷ 8 (128 MiB on 2 GiB:
+  a 16 MiB small lane for ≤ 1 MiB requests, a strict-FIFO large lane). It
+  waits up to 15 s, then answers a transport 429 `code: body_memory`
+  outside `MCP-REFUSAL`. Overrides only go the safe way (multiplier ≥ 8,
+  fraction ≤ 0.5, budget ≤ the limit's safe allocation), and the **lifespan**
+  — never `Settings`, which the alembic init container imports — refuses to
+  start when one maximum write cannot fit (≈ 1.1 GiB minimum).
+- **`TRUSTED_PROXY_IPS` is the single control of forwarded-header trust**
+  (#189). It is validated at boot, stored **canonicalised** (`192.168.0.10/24`
+  → `192.168.0.0/24`, because uvicorn's middleware silently matches nothing on
+  a host-bit CIDR), logged once at startup, and it drives the app's
+  `ProxyHeadersMiddleware`. uvicorn's own layer is switched **off**
+  (`--no-proxy-headers` in the Dockerfile and every compose `command:`
+  override) — it rewrites the client address *before* the app's middleware
+  runs, so a narrowed setting could not undo it. Do not re-enable it or set
+  `FORWARDED_ALLOW_IPS`.
+- **Machine-facing paths refuse plaintext HTTP** (#196): a priority-200
+  Traefik router on the `http` entrypoint, in `docker-compose.yml`'s labels,
+  answers 403 via `ipAllowList` on `192.0.2.0/32` for `/mcp`, `/transfer`,
+  `/health`, `/token`, `/register`, `/revoke`, `/.well-known` (except the ACME
+  challenge) and the Bearer-qualified root. Browser paths keep redirecting.
+  The documentation range is the mechanism, not a placeholder — do not "fix" it.
 
 ## The control table
 
@@ -638,8 +721,7 @@ A proxy cannot condition on the **response status**, so a `ratelimit`
 middleware on `obsidian-mcp-api-rtr` would have to throttle *authenticated*
 agents in order to bound *unauthenticated* probing — and `/transfer/*`,
 `/health` and `/.well-known` share that router. On top of that the host's
-Traefik static configuration is outside this repo (`CLAUDE.md`, "Public repo —
-host paths live outside the tree"), so a control expressed there would not be
+Traefik static configuration is outside this repo (`CLAUDE.md`, "Hard limits"), so a control expressed there would not be
 reproducible from the tree. The `docker-compose.yml` labels are unchanged, with
 a comment there recording the decision.
 

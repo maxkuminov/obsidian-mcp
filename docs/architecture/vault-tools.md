@@ -1,6 +1,220 @@
 # Vault tools: writes, reads, section addressing, size caps
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching any note or file tool — this is the destructive-write surface.
+> Read before touching any note or file tool — this is the destructive-write surface.
+
+## In short: decisions not to undo
+
+- **A change to the heading scan, or to where a section's body begins, bumps
+  `CHUNKING_VERSION`.** Otherwise every stored section number silently names
+  the wrong section. See "Section addressing" below.
+- Vault mounted read-write at /obsidian in container
+- **A published file's permissions come from a rule, never a fixed mode**
+  (#447; owner, in his words: "keep a note's existing permissions on edit").
+  Every write publishes a new inode staged at 0600, so `vault_fs.apply_plan`
+  writes the plan onto it before the one payload `fsync`. **Edit** (a
+  regular file is replaced): its bits (`0o777`), POSIX access ACL and gid.
+  **Create**: what `open(O_CREAT, 0o666)` gets in the destination folder
+  (its default ACL, umask not applied; else `0o666 & ~umask`), computed for
+  uploads although they stage in `.transfer-tmp`. A gid the server cannot
+  set (`EPERM`/`EINVAL`) moves the owning group's permissions to a named
+  group entry, never broader; any other failure is `PermissionsNotApplied`
+  → `io_failure` / pre-publication 500, nothing published; no fallback to
+  the other rule, no uid `fchown`. A named staged copy carries those
+  permissions from then on, so its bytes are compared with the payload
+  after the `fsync` (`_require_staged_bytes`; a difference is
+  `concurrent_write`; a refused read-back skips that comparison only for a copy whose applied mode gives the owner no read, else refuses the write). The overwrite branch re-captures before
+  the `expected=` comparison (a difference is `concurrent_write`), so the
+  compare-to-rename window is unchanged. New folders get `mkdirat` 0o777
+  only under a default ACL, else 0o755; `.transfer-tmp` stays 0700. See
+  "Published file
+  permissions (#447)" below.
+- Read responses are capped in characters (`MAX_READ_RESPONSE_CHARS`, default
+  40,000) independently of the byte caps on disk I/O — see "Three kinds of size cap"
+  in this note. Tool output is model
+  input; the server must bound it.
+- **Every tool publishes a `title` and all four `ToolAnnotations` hints
+  explicitly** (#343). Nineteen read tools are read-only/idempotent/closed;
+  the destructive set is the write-bucket set minus `create_note` and
+  `add_task` (#428: inserts one line, removes no byte) plus
+  `request_upload` (its `overwrite=True` link overwrites on redemption);
+  `import_from_url` alone is open-world. **Hints, not enforcement** — nothing
+  server-side reads them; `_tracked` and `_require_write` enforce as before.
+  `FastMCP(instructions=SERVER_INSTRUCTIONS)` is ≤ 2,000 characters with a
+  ≤ 512-character lead that states the round trip *with its conditions* and
+  `expected_hash` as optional. No description exceeds 4,000 characters on the
+  wire (the raw docstring is what ships); the four long ones lead with their
+  contract and the reasoning moved to the vault-tools note. See
+  "Tool metadata" below.
+  **`tools/list` is scoped by the presented credential** (#358): an OAuth
+  grant without `readwrite` lists 20 — the full list minus
+  `tool_permissions.WRITE_REQUIRED_TOOLS` (thirteen names), the one literal that also drives
+  `_tracked`'s body-boundary write gate (after quota, so spend is unchanged);
+  API keys of either permission, `readwrite` grants, sandbox and in-process
+  callers list 33, byte-identical to `tests/fixtures/tools_list_full_v3.json`
+  (the oracle since #430 — regenerate only deliberately; `tools_list_full_v2.json`
+  stays the 1.3 record, derived from v3 by a test, and `tools_list_full_v1.json`
+  the 1.0 freeze record, derived from v2). The seam is the
+  public `list_tools()` override (survives SDK 2.x); no setting, no
+  `list_changed`, instructions unfiltered.
+- **Task writes address a line by `path` + id, re-derived from the bytes
+  being replaced** (#428, migration 039, extraction version 5). The id is
+  `sha256("omcp-task-v1\0" + uncut text)[:12]` (status, indent, marker and
+  quote prefix excluded), suffixed `.<i>of<n>` when identical lines share a
+  key; `note_tasks.task_key` / `key_ordinal` / `key_count` store it. Every
+  write re-reads the note, re-derives every id (`tasks_from_note_text`, the
+  one definition the pass and refresh share), plans, **verifies** (every other
+  line and task unchanged, no line changes owner by the **uncapped**
+  continuation block, tags conserved) and publishes with
+  `write_file_at(expected=existing_bytes)`; no index line number is ever
+  trusted. **A suffixed id always needs `expected_hash`** (every mode); in
+  required mode a bare id satisfies it and `add_task` is exempt. No hash →
+  up to 3 attempts on an in-call conflict, then `concurrent_write`; it
+  narrows nothing about the declared `expected=`→rename window. **Minimal
+  edits**: only the changed field's characters move, never the plugin's
+  whole-line rebuild; ambiguity (duplicated or stranded fields, inline code
+  in the run) is `task_malformed`, never a pick. **Recurrence is a closed
+  grammar** (`task_recurrence.py`, stdlib only, no rrule port); anything
+  else is `recurrence_unsupported`, and nothing completes without its next
+  occurrence. **The write-time refresh** (`task_index.refresh_note_tasks`)
+  rewrites only that note's task rows from the *published* bytes, derived
+  before its transaction, under the note's row lock with a 2 s
+  `lock_timeout` and a byte re-check (`superseded`) — **no generation lock,
+  ever**; `tasks_source_hash` / `tasks_refreshed_at` mark task-dirty rows,
+  which the pass never stat-shortcuts (R3) and keeps only when refreshed at
+  or after its `scan_started_at` (R4), so every row converges and none is
+  stuck. A refresh that cannot run leaves the write standing:
+  `index: may lag (<code>)`. Since #432 `edit_note`, `set_frontmatter`
+  and every `write_file` to a note path also attempt the refresh, after
+  their change-feed event, only when the replaced or published bytes may
+  hold a checkbox (`tasks.may_hold_tasks`, a superset of the extractor),
+  and silently: their output is unchanged, and a refresh that cannot run
+  leaves the rows to the next pass. `delete_note` always clears the deleted
+  note's task rows (absence form, never over a recreated file).
+  `create_note`, imports, uploads and `move_note`'s link rewrites wait for
+  the pass (task-refresh-on-write L1/L4). Settings
+  are per owner scope in `task_settings` (durable, `UNIQUE NULLS NOT
+  DISTINCT`, NULL fields → `TASKS_*` env defaults); an invalid
+  `TASKS_DEFAULT_TIMEZONE` (or, since #434, `TASKS_RULE`,
+  `TASKS_RULE_TAGS`, `TASKS_GLOBAL_FILTER`) refuses boot, init container
+  included. 032 skips
+  exactly 039's marked units by an allow-list a future `note_tasks` revision
+  must extend on purpose. See
+  "Task tools (#428)" below, and [indexing and embeddings](indexing-and-embeddings.md).
+- **A checkbox is not a task; the task rule says which are** (#434,
+  migration 040). Per owner scope: `all` (every checkbox — **the default,
+  byte-identical to v1.3.0**, cursors included), `fields` (a date,
+  priority or recurrence field, or a task tag matched like `tags=`) or
+  `filter` (case-sensitive `strpos` of the stored text, the plugin's
+  global filter; reverses #428 L12). Evaluated at query time from indexed
+  columns in **one place**, `task_rule.rule_clause` composed into
+  `task_query.scope_clause` (listing, counts, agenda, `duplicate_scan`);
+  `scope="all"` lifts it. Rows cut at 1,000 text characters or 64 tags
+  are **kept and counted** (`kept though unsure`), never hidden; an
+  unevaluable stored rule is `all`, stated on the rule line (≤ 320) with
+  `excluded by rule` and `pass scope="all"…`. Inherited from
+  `TASKS_RULE` / `TASKS_RULE_TAGS` / `TASKS_GLOBAL_FILTER` as one unit;
+  invalid values (or `filter` without text) refuse boot, init container
+  included. The filter text is validated (no backtick, field emoji,
+  comment marker, leading structure) because `add_task` **prepends** it,
+  and the combined description is structure-checked again before any
+  dry run or publish. The rule never blocks a write; `add_task` /
+  `update_task` state a non-task. The cursor digest carries the rule only
+  when one applies. 039 skips exactly 040's marked units (its own
+  allow-list). See
+  "The task rule (#434)" below.
+- **`move_task` writes the destination first and the source only after
+  re-checking it** (#430, no migration). It moves one **top-level, unquoted**
+  task with its whole continuation block, byte for byte (only line endings
+  follow the destination); a nested or callout task, a block holding a
+  quote, fence or heading line, or a quoted destination anchor is
+  `task_malformed` (the smaller first version, Q0; re-framing is the
+  documented next step in the change's design). The destination insert is
+  published first; the source removal is one confirmed publication whose
+  synchronous callback re-reads the destination and requires the moved
+  lines at their position (`destination_still_holds`) with no `await`
+  before the source write. Every stop after the destination publication is
+  `task_move_incomplete` (partial, never `nothing_written`; sentinel
+  `destination_path` / `source_id` / `destination_id` / `reason`) whose
+  `destination:` / `source:` lines state **only what was verified** and whose
+  `complete with:` names the exact call. An identical destination copy is
+  `duplicate_task`, never proof of an earlier move; only an explicit
+  `resume=true` (exactly one byte-identical copy, else `resume_unmatched`)
+  removes the source copy — never automatic. Each note keeps its own
+  permissions (#447 edit rule; `PermissionsNotApplied` is a nothing-written
+  `io_failure` at the destination, `permissions_not_applied` at the source).
+  Two refreshes per move, never two row locks at once; one write token.
+  **L17**: an outside save of an older destination between the re-check and
+  the source rename (or after the move) can still lose the task — stated,
+  not solved. See
+  "Moving a
+  task (#430)" below.
+
+## The tool list
+
+33 tools, all registered in `src/mcp_server/server.py` and all wrapped by
+`_tracked`, which resolves the caller's vault root *before* the tool body runs
+— that decorator is the whole enforcement of "this user has no vault"
+([vault roots and tenancy](vault-roots-and-tenancy.md)).
+Every registration carries `title=` and `annotations=` (one of four shared
+`ToolAnnotations` shapes); `tests/test_issue_343_tool_metadata.py` fails on a
+registration without them, on a description over 4,000 characters, and on a
+destructive set that drifts from the write bucket.
+
+A read-only OAuth grant **sees 20 of the 33** (#358): `tools/list` omits the
+thirteen names in `src/mcp_server/tool_permissions.py`'s `WRITE_REQUIRED_TOOLS`
+(the twelve-tool write bucket plus `request_upload`). That same literal drives the write
+gate `_tracked` runs at the body boundary, so the list and enforcement cannot
+drift; a hidden tool called by name is refused `permission_denied` as before.
+API keys and `readwrite` grants see all 33. See
+this note, "Who sees which tools (#358)".
+
+**Search and read** — `keyword_search`, `semantic_search`, `hybrid_search`
+(RRF of the two, for a query that is neither clearly an identifier nor a
+paraphrase; it and `semantic_search` take the optional `rerank` argument,
+#367), `read_note`, `list_notes`, `get_tags`, `get_recent`, `get_vault_guide`, `get_changes`
+(the change feed, after an `ev:<seq>` cursor or a UTC date; `by` =
+`any | me | agents | human`), and `list_tasks` / `task_agenda` (see **Tasks** below).
+
+**Graph**
+- `get_backlinks(path, limit)` — notes that link TO `path` (resolved links only).
+- `get_links(path)` — outgoing links from `path`, both resolved and dangling.
+- `get_neighborhood(path, depth=1, limit=50)` — undirected BFS over the resolved-link graph; capped at `depth ≤ 5` and `limit ≤ 200`.
+- `find_related(path, limit=10)` — semantic neighbors via averaged chunk embeddings; pgvector cosine distance, deduped per note.
+- `find_orphans(folder, limit)` — notes with no incoming or outgoing resolved links; vault-hygiene tool.
+
+Link extraction lives in `src/services/links.py`. The extractor strips fenced/inline code before regex matching for `[[wikilink]]`, `![[embed]]`, and `[md](path.md)` forms. Targets are resolved at index time and stored in `note_links`. On startup, if `note_links` is empty the indexer runs a one-shot backfill across all notes (logged with progress and surfaced on the dashboard).
+
+**Write** — `create_note`, `edit_note`, `move_note`, `delete_note`,
+`set_frontmatter`. Markdown only, all publishing through
+`vault._atomic_write_at` against a descriptor opened at validation. The
+destructive-write surface: read
+this note first.
+
+**Raw files (non-markdown)** — `read_file`, `write_file`, `list_files`,
+`delete_file`. Pure byte transport, same traversal and dot-dir guards, no
+indexing.
+
+**Tasks** (optional; plain `- [ ]` checkboxes work, Tasks-plugin emoji
+fields optional) — `list_tasks` and `task_agenda` read `note_tasks`, never a
+file; `complete_task`, `update_task` (both `path` + task id) and `add_task`
+write one line, and `move_task` (`path` + task id + `to_path`, #430) moves
+one top-level task with its block to another note or section, destination
+first (all four: write bucket, `write` class, `WRITE_REQUIRED_TOOLS`).
+Default listings and `add_task`'s index-side duplicate check apply the
+caller's task rule (#434: `all` | `fields` | `filter`, panel Tasks card or
+`TASKS_RULE*` / `TASKS_GLOBAL_FILTER`); `scope="all"` lists every checkbox.
+`list_tasks` is registered after the first 25 (then `get_changes`, then
+`hybrid_search`), so those keep the 5a391ca fixture's order; the four #428
+tools follow `hybrid_search` in the order `task_agenda`, `complete_task`,
+`update_task`, `add_task`, so the first 28 keep theirs, and `move_task`
+follows `add_task` (the rest are in
+`tools_list_schema_additions.json`; the deliberately amended filter-tool
+schemas are in `tools_list_schema_amendments.json`).
+
+**Transfer** — `request_upload`, `check_upload`, `request_download`,
+`import_from_url`, plus the public `/transfer/*` routes. A capability pins
+everything it may do at mint time; see
+[file transfer](file-transfer.md).
 
 ## Unknown arguments are refused (#295)
 

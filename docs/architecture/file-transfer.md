@@ -1,6 +1,6 @@
 # File transfer
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching `src/transfer/`, `src/services/vault_fs.py`, or the mint/redeem tools.
+> Read before touching `src/transfer/`, `src/services/vault_fs.py`, or the mint/redeem tools.
 
 ## File transfer
 

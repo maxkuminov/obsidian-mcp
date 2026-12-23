@@ -1,6 +1,36 @@
 # Schema drift and migrations
 
-> Deep rationale extracted from `CLAUDE.md`. Read before writing or reviewing a migration.
+> Read before writing or reviewing a migration.
+
+## In short: decisions not to undo
+
+- **A new column, CHECK or index on `note_tasks` must be added to migration
+  032's `LATER_*` allow-lists, and a new unit on `task_settings` to 039's
+  `LATER_SETTINGS_*` lists**, each with its exact marker, or a stamp-back
+  re-run of that migration refuses it. See "032's allow-list" and "039's
+  allow-list" below.
+- **Internal hops have one transport policy each** (#184, #185). Database TLS
+  is `DATABASE_SSL_MODE` only (default `prefer`; a TLS key in `DATABASE_URL`
+  or any `PGSSL*` variable is refused); strict modes are an explicit
+  `SSLContext` in both engines, refuse every Unix-socket route before
+  connecting, and the lifespan exits on an unencrypted session. The active
+  embedding URL must be `https` or loopback unless `EMBEDDING_ALLOW_PLAINTEXT`,
+  and every embedding HTTP client comes from `embedding_http_client`
+  (`trust_env=False`, no redirects). The optional reranker (#367) is a third
+  hop under the same policy: `RERANK_URL` judged by the same parser with its
+  own `RERANK_ALLOW_PLAINTEXT`, every client from `rerank_http_client`. See [indexing and embeddings](indexing-and-embeddings.md).
+- **The app is never the PostgreSQL superuser** (#324). The lifespan reads
+  `rolsuper` for `current_user` after the transport assertion and exits
+  unless `DATABASE_ALLOW_SUPERUSER=true` — every deployment, by owner
+  decision; k3s (`obsidian_mcp`, non-superuser) passes. The compose bundles
+  bootstrap as `postgres` (password in gitignored `postgres.env`, postgres
+  service only; the app service blanks `POSTGRES_PASSWORD`) and create
+  `obsidian_mcp` NOSUPERUSER owning its database, validated before `initdb`
+  by `docker/postgres-entrypoint.sh`. Migrations need only database
+  ownership + `TEMP`; `test_nonsuperuser_migrations_pg.py` gates it, so a
+  new extension goes in the init scripts, never a migration. Pre-#324
+  compose volumes convert by hand with `docker/upgrade-split-db-roles.sql`
+  (nothing automatic).
 
 ## Schema drift is not only what `alembic check` sees
 

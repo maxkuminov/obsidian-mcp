@@ -1,6 +1,20 @@
 # Vault roots, tenancy, and the admission gate
 
-> Deep rationale extracted from `CLAUDE.md`. Read before touching `APIKeyMiddleware`, `_vault_root`, the owner predicates, or anything that publishes into a vault.
+> Read before touching `APIKeyMiddleware`, `_vault_root`, the owner predicates, or anything that publishes into a vault.
+
+## In short: decisions not to undo
+
+- Two active users' vault roots may not overlap. `src/services/vault_overlap.py`
+  compares each pair by inode identity `(st_dev, st_ino)` and by a
+  **component-wise** canonical-containment test, at assignment time and before
+  every pass (five entry points, `detect_and_publish`); an affected pair is
+  refused by every MCP tool, pass stage and transfer redemption, and nothing is
+  deleted. **Until a snapshot is published, `_vault_root` refuses every
+  multi-user caller** — the lifespan publishes synchronously before serving.
+  A bind-mount *graft* is undetected **by decision** (L1/L2, owner-accepted
+  2026-09-21, #262: never mount one tenant's directory inside another's root)
+  and the consequence is cross-tenant read/overwrite/delete.
+- `MCP_SANDBOX_MODE=true` is a registry-eval-only switch: lifespan skips `_check_embedding_dim` and the indexer, and `APIKeyMiddleware` bypasses auth on `/mcp/*`. Lets Glama's sandbox build the image and validate MCP introspection without external deps. Never enable in production — tools register but cannot run.
 
 ## The vault assignment is the admission gate for every tool
 
