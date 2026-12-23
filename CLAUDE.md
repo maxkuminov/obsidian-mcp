@@ -16,8 +16,9 @@ person seeing the query. Say this when you brief a reviewer.
   server).
 - **Merging to `main` deploys production** when an image input changed: CI → `image` workflow → Flux on the homelab k3s.
   Every pod start dumps the database and then runs `alembic upgrade head`, so a merge also migrates. Merges that change
-  no image input (docs, tests, Compose files) build nothing. Production settings live in the private `maxkuminov/infra`
-  repo (`apps/homelab/obsidian-mcp/deploy`); changing one there restarts the pod, with a short outage. A `v*` tag publishes the
+  no image input (docs, tests, Compose files) build nothing. Production settings live in the private infra
+  repo. Changing a non-secret one there restarts the pod, with a short outage; a changed secret takes effect only at the
+  next pod start. A `v*` tag publishes the
   image and `server.json` to the public MCP Registry; it is not a deploy.
 - **Never run the Compose targets on the production host** (`make deploy`, `up`, `restart`, `db-migrate`,
   `reset-embeddings`, `rebuild-tsvectors` and the like): they would start the old container beside the live pod. The guard
@@ -49,7 +50,7 @@ The standard flow is in `~/.claude/rules/engineering-workflow.md`. Specific to t
 | Always | `pytest tests` (the offline part) and `make test-integration` (a throwaway Postgres) |
 | Dependencies | `make audit` |
 | A migration | `make test-schema`; after it is deployed, `alembic check` in the app container must say "No new upgrade operations detected" |
-| Any change to ranking, query parsing, fusion, reranking, chunking, or the embedding model or provider | `make search-eval` (synthetic fixture). Then on a restored `BACKUP_FULL=1` copy: `make search-eval-export` (`USER_ID=` on a multi-user server); **before the change**, `make search-eval-snapshot SEARCH_EVAL_DATA=.search-eval SEARCH_EVAL_DATABASE_URL=<copy>`; after it, `make search-eval` with the same two variables and the incumbent as `BASELINE`. **Attach `report.json` to the PR. It must say `attachable: true`; a non-attachable report may not be attached.** `CORPUS_LOSS` invalidates a run. A change with a mechanical bar also runs `python -m scripts.search_eval gate`, and its table goes in the PR. |
+| Any change to ranking, query parsing, fusion, reranking, chunking, or the embedding model or provider | `make search-eval` (synthetic fixture). Then on a restored `BACKUP_FULL=1` copy, following the search-evaluation steps in `DEPLOYMENT.md`: `make search-eval-export DB_BACKEND=docker DB_CONTAINER=<scratch container> SEARCH_EVAL_DB_NAME=<the copy's database>` (without these three it reads production; add `USER_ID=` on a multi-user server); **before the change**, `make search-eval-snapshot SEARCH_EVAL_DATA=.search-eval SEARCH_EVAL_DATABASE_URL=<copy>`; after it, `make search-eval` with the same two variables, the same `USER_ID=` and the incumbent as `BASELINE`. **Attach `report.json` to the PR. It must say `attachable: true`; a non-attachable report may not be attached.** `CORPUS_LOSS` invalidates a run. A change with a mechanical bar also runs `python -m scripts.search_eval gate`, and its table goes in the PR. |
 
 - **`pytest tests` does not run `tests/integration/`** when `PGVECTOR_TEST_ADMIN_URL` is unset: those modules skip
   themselves. Only `test_transfer_pg.py`, a security gate, errors instead; `OMCP_ALLOW_SKIP_TRANSFER_INTEGRATION=1` opts

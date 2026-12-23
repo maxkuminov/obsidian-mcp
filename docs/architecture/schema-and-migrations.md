@@ -5,8 +5,10 @@
 ## In short: decisions not to undo
 
 - **A new column, CHECK or index on `note_tasks` must be added to migration
-  032's `LATER_*` allow-lists**, or a stamp-back re-run of 032 refuses it. See
-  "032's allow-list" below.
+  032's `LATER_*` allow-lists, and a new unit on `task_settings` to 039's
+  `LATER_SETTINGS_*` lists**, each with its exact marker, or a stamp-back
+  re-run of that migration refuses it. See "032's allow-list" and "039's
+  allow-list" below.
 - **Internal hops have one transport policy each** (#184, #185). Database TLS
   is `DATABASE_SSL_MODE` only (default `prefer`; a TLS key in `DATABASE_URL`
   or any `PGSSL*` variable is refused); strict modes are an explicit
