@@ -25,10 +25,13 @@ function per field family.** Everything below is why each of those is one and no
   target at its first `?`; the raw path stays (no route carries a secret in a
   path). DCR refuses a `client_name` / redirect URI that is not UTF-8 or holds
   a NUL before the database. `username_submitted` stays verbatim (64) pending a decision.
-- **The MCP SDK's root-logger lines are withheld.** Its session loop quotes a
-  malformed request, tool arguments included, at WARNING and in full at DEBUG.
-  `SdkPayloadFilter`, on the root logger itself so that it covers the health
-  page's buffer too, keeps the SDK's source line, the level and the
+- **MCP SDK lines that quote the caller are withheld.** Its session loop quotes
+  a malformed request, tool arguments included, through the root logger; its
+  dispatcher logs an unknown tool name and the whole body of a response the
+  server never asked for; FastMCP logs an unknown prompt name, or the URI of a
+  resource that failed to read.
+  `SdkPayloadFilter`, on those three loggers themselves so that it covers the
+  health page's buffer too, keeps the SDK's source line, the level and the
   exception class, and drops the text.
 
 ## The SDK wins the import race, so the fix has to run late
@@ -562,12 +565,14 @@ point of logging them at that level.
   exception can quote the value of the offending handshake header (an
   `Upgrade`, `Sec-WebSocket-*` or `Origin` value, never `Authorization`).
   They exist only with `uvicorn.error` at DEBUG, which no deployment runs.
-* **Two channels outside the field policy** are not covered by #456: caller
+* **One channel outside the field policy** is not covered by #456: caller
   text inside an exception message rendered in a `tool_exception` `stack`
-  (an `OSError` quoting an over-long path argument), and the messages
-  and tracebacks of the MCP SDK's **named** loggers (an unknown tool or prompt
-  name, and the whole body of a response the server never asked for).
-  Both are follow-ups; the SDK's root-logger lines are withheld (above).
+  (an `OSError` quoting an over-long path argument). A
+  follow-up. The MCP SDK's caller-quoting lines are withheld (above); its other
+  loggers keep their text. One of them quotes a refused `Origin` or
+  `Content-Type` header at WARNING, on purpose: an operator needs the refused
+  origin to correct `ALLOWED_ORIGINS`. At DEBUG, which no deployment runs,
+  `sse_starlette` logs response chunks.
 
 * **Nothing bounds event admission** — `mcp-rate-limits` (#188/#194). Log
   retention, shipping and Loki cardinality are operator concerns.

@@ -5,14 +5,16 @@ error (which quotes the input) at WARNING and the whole message at DEBUG.
 """
 from __future__ import annotations
 
+import json
 import logging
 
 import anyio
 import pytest
+from mcp.server.fastmcp import FastMCP
 from mcp.server.lowlevel import Server
 from mcp.shared.memory import create_client_server_memory_streams
 from mcp.shared.message import SessionMessage
-from mcp.types import JSONRPCMessage, JSONRPCRequest
+from mcp.types import JSONRPCMessage, JSONRPCRequest, JSONRPCResponse
 
 from src import logging_setup
 from src.logging_setup import SdkPayloadFilter, StructuredFormatter
@@ -67,8 +69,8 @@ def _send_malformed_tool_call() -> None:
 
 def test_a_malformed_tool_call_is_logged_without_its_content(capture):
     _send_malformed_tool_call()
-    out = "\n".join(capture.lines)
-    assert CANARY not in out
+    assert CANARY not in "\n".join(capture.lines)
+    out = "\n".join(line for line in capture.lines if json.loads(line)["logger"] == "root")
     assert out.count(SdkPayloadFilter.WITHHELD) == 2  # the WARNING and the DEBUG line
     assert out.count("(session.py:") == 2 and out.count(", ValidationError)") == 2
 
@@ -106,6 +108,69 @@ def test_other_records_are_left_alone(path, name):
     assert record.getMessage() == f"failed: {CANARY}" and record.exc_info
 
 
+def test_a_python_warning_keeps_its_class():
+    record = logging.LogRecord(
+        "mcp.server.lowlevel.server", logging.INFO, "/x/mcp/server/lowlevel/server.py", 7,
+        "Warning: %s: %s", ("RuntimeWarning", CANARY), None)
+    assert SdkPayloadFilter().filter(record)
+    assert record.getMessage() == f"{SdkPayloadFilter.WITHHELD} (server.py:7, RuntimeWarning)"
+
+
+def test_a_message_that_is_not_a_string_is_withheld():
+    record = logging.LogRecord(
+        "mcp.server.lowlevel.server", logging.ERROR, "/x/mcp/server/lowlevel/server.py", 7,
+        {"note": CANARY}, None, None)
+    assert SdkPayloadFilter().filter(record)
+    assert CANARY not in record.getMessage()
+
+
 def test_configuring_twice_installs_one_filter(capture):
     logging_setup.configure_logging(level="DEBUG", fmt="json")
     assert sum(isinstance(f, SdkPayloadFilter) for f in logging.getLogger().filters) == 1
+
+
+# ── the SDK's named loggers ─────────────────────────────────────────────────
+
+
+def _send_to_fastmcp(message) -> None:
+    """One message, then a ping whose answer proves the message was handled."""
+    async def main():
+        server = FastMCP("probe")._mcp_server
+        async with create_client_server_memory_streams() as (client, served):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(lambda: server.run(
+                    *served, server.create_initialization_options(), stateless=True))
+                for item in (message, JSONRPCRequest(jsonrpc="2.0", id=99, method="ping")):
+                    await client[1].send(SessionMessage(JSONRPCMessage(item)))
+                with anyio.fail_after(10):
+                    while (await client[0].receive()).message.root.model_dump().get("id") != 99:
+                        pass
+                tg.cancel_scope.cancel()
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("filtered", [True, False])
+@pytest.mark.parametrize("message, logger, level", [
+    (JSONRPCResponse(jsonrpc="2.0", id="x", result={"note": CANARY}),
+     "mcp.server.lowlevel.server", "ERROR"),
+    (JSONRPCRequest(jsonrpc="2.0", id=1, method="tools/call",
+                    params={"name": CANARY, "arguments": {}}),
+     "mcp.server.lowlevel.server", "WARNING"),
+    (JSONRPCRequest(jsonrpc="2.0", id=1, method="prompts/get", params={"name": CANARY}),
+     "mcp.server.fastmcp.server", "ERROR"),
+], ids=["unsolicited-response", "unknown-tool", "unknown-prompt"])
+def test_the_named_loggers_do_not_quote_the_caller(
+    capture, monkeypatch, message, logger, level, filtered
+):
+    """`filtered=False` guards the guard: without the filter the line leaks."""
+    if not filtered:
+        monkeypatch.setattr(logging.getLogger(logger), "filters", [])
+    _send_to_fastmcp(message)
+    lines = [line for line in map(json.loads, capture.lines)
+             if line["logger"] == logger and line["level"] == level]
+    assert lines, capture.lines
+    assert (CANARY in json.dumps(lines)) is not filtered
+    if filtered:
+        assert CANARY not in "\n".join(capture.lines)
+        assert "Processing request of type PingRequest" in "\n".join(capture.lines)
