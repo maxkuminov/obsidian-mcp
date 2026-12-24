@@ -292,6 +292,26 @@ async def test_guide_points_at_list_tasks_in_its_tasks_section(vault):
         assert word not in tasks
 
 
+async def test_guide_bases_section_matches_the_file_tools(vault, readwrite):
+    """The calls the primer's Bases section names work on a `.base` file (#349)."""
+    guide = await tools.get_vault_guide_impl()
+    bases = guide.split("## Bases", 1)[1].split("\n## ", 1)[0]
+    assert 'encoding="text"' in bases
+    assert "not indexed" in bases
+
+    text = "views:\n  - type: table\n    name: All\n"
+    (vault / "Views").mkdir()
+    (vault / "Views" / "Books.base").write_text(text, encoding="utf-8")
+    listed = await tools.list_files_impl(".", pattern="*.base", recursive=True)
+    assert "Views/Books.base" in listed
+    assert await tools.read_file_impl("Views/Books.base", encoding="text") == text
+    assert text not in await tools.read_file_impl("Views/Books.base")
+
+    changed = text.replace("All", "Read")
+    await tools.write_file_impl("Views/Books.base", changed, encoding="text", overwrite=True)
+    assert (vault / "Views" / "Books.base").read_text(encoding="utf-8") == changed
+
+
 async def test_guide_explains_the_transfer_flow(vault):
     """An agent that cannot pass bytes has to discover the link flow here."""
     result = await tools.get_vault_guide_impl()

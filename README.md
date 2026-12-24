@@ -1948,6 +1948,10 @@ description of where the vault's conventions live, not as an order —
 so the agent gets pulled into the right behavior even without
 prompting.
 
+Don't put contact details or other private data in the vault's
+`CLAUDE.md`: `get_vault_guide()` returns the whole file to any client
+connected to that vault, read-only ones included.
+
 ## Multi-user mode
 
 Single-user mode is the default and works exactly as described above —
