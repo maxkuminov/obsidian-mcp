@@ -40,6 +40,12 @@ from sqlalchemy import bindparam, insert, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.types import String
 
+from src.auth.session import (
+    _current_tool_name,
+    actor_columns,
+    current_principal,
+    current_user_id,
+)
 from src.config import settings
 from src.models.db import NoteEvent
 from src.oauth.grants import NOTE_EVENTS_LOCK_NS
@@ -436,8 +442,6 @@ async def record_tool_events(
         if not events:
             return
         if user_id is ...:
-            from src.auth.session import current_user_id
-
             user_id = current_user_id.get()
         if attribution is None:
             attribution = current_attribution()
@@ -461,15 +465,8 @@ async def record_tool_events(
 
 def current_attribution(tool: str | None = None) -> Attribution:
     """The request's attribution, from the same ContextVars `usage_logs` uses."""
-    from src.auth.session import actor_columns, current_principal
-
     if tool is None:
-        try:
-            from src.mcp_server.tools import _current_tool_name
-
-            tool = _current_tool_name.get()
-        except Exception:  # noqa: BLE001
-            tool = None
+        tool = _current_tool_name.get()
     return Attribution.of(tool=tool, actor=actor_columns(),
                           principal=current_principal.get())
 

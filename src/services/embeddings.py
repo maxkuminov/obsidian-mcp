@@ -31,6 +31,7 @@ from src.services.index_state import (
     state_table_exists,
 )
 from src.services.links import BODY, scan_fences
+from src.services.owner_scope import _note_owner_predicate
 from src.services.transport_security import embedding_http_client
 
 logger = logging.getLogger(__name__)
@@ -2758,11 +2759,7 @@ async def rechunk_pending_count(session: AsyncSession, user_id: int | None) -> i
     in the same `REPEATABLE READ, READ ONLY` transaction as their query."""
     from sqlalchemy import func
 
-    owner = (
-        NoteMetadata.user_id.is_(None)
-        if user_id is None
-        else NoteMetadata.user_id == user_id
-    )
+    owner = _note_owner_predicate(user_id)
     return int(
         (
             await session.execute(

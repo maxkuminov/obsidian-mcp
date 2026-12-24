@@ -738,7 +738,7 @@ NULL-owned.
   and *where* it rides decides two different things.** In a JOIN's ON clause a
   cross-owner target simply fails to resolve; as a WHERE on the joined row it
   would discard every *dangling* link too, which is what `get_links` exists to
-  report. `_owner_predicate_for(entity, uid)` exists so an alias can carry it.
+  report. `_owner_predicate_for(entity, uid)` (`src/services/owner_scope.py`) exists so an alias can carry it.
 - **An edge admitted into the neighborhood BFS or the orphan calculus changes
   what the answer *is*.** It occupies a slot against `limit`, it can bridge two
   owned notes through a row the caller cannot see, and on the target side it

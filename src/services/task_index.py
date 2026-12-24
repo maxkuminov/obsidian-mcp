@@ -167,9 +167,9 @@ def _lagged(code: str) -> RefreshResult:
 
 
 def _owner(uid: int | None):
-    """The total owner mapping: None is IS NULL. The ONE implementation,
-    `tools._note_owner_predicate` (imported at call time, as `task_query`
-    does: `tools` imports this module), so tenancy has a single definition."""
+    """The total owner mapping (`owner_scope`): None is IS NULL. Read through
+    `tools` at call time (`tools` imports this module), because
+    `test_tenancy_has_one_owner_predicate` replaces it there."""
     from src.mcp_server import tools
 
     return tools._note_owner_predicate(uid)

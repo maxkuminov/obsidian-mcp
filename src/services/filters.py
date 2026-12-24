@@ -8,6 +8,7 @@ risks divergence (escape rules, containment semantics).
 from sqlalchemy import Select
 
 from src.models.db import NoteMetadata
+from src.services.owner_scope import _note_owner_predicate
 
 
 def _escape_like(s: str) -> str:
@@ -64,8 +65,4 @@ def apply_note_filters(
         stmt = stmt.where(NoteMetadata.tags.contains(tags))
     if frontmatter:
         stmt = stmt.where(NoteMetadata.frontmatter.contains(frontmatter))
-    if user_id is None:
-        stmt = stmt.where(NoteMetadata.user_id.is_(None))
-    else:
-        stmt = stmt.where(NoteMetadata.user_id == user_id)
-    return stmt
+    return stmt.where(_note_owner_predicate(user_id))

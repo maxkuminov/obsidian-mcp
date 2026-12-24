@@ -54,6 +54,13 @@ import re
 from typing import Any
 
 from src.services import task_dates, task_line, task_rule
+from src.services.owner_scope import _note_owner_predicate
+from src.services.text_tokens import (
+    _b64url,
+    _echo,
+    _task_owner_discriminator,
+    _task_path_hash,
+)
 
 # ── constants ────────────────────────────────────────────────────────────────
 
@@ -317,18 +324,12 @@ class AgendaPage:
     rule: RuleCounts | None = None
 
 
-# ── helpers shared with tools.py (imported lazily: tools imports us) ─────────
-
-
-def _tools():
-    from src.mcp_server import tools
-
-    return tools
+# ── small helpers ────────────────────────────────────────────────────────────
 
 
 def owner_discriminator(uid: int | None) -> str:
     """`o`: the #350 owner discriminator, unchanged."""
-    return _tools()._task_owner_discriminator(uid)
+    return _task_owner_discriminator(uid)
 
 
 def _encodable(value: str) -> bool:
@@ -338,7 +339,7 @@ def _encodable(value: str) -> bool:
 
 
 def _shown(value: Any) -> str:
-    return _tools()._echo(str(value))
+    return _echo(str(value))
 
 
 def _refuse(message: str) -> QueryRefusal:
@@ -615,16 +616,15 @@ def sort_key_values(row: dict, order_by: str) -> list:
 def encode_cursor(spec: CursorSpec, row: dict, *, compact: bool) -> str:
     """The version-2 `next` token for the row last rendered. The full form
     carries the path, the compact form its hash; never a `notes_metadata.id`."""
-    tools = _tools()
     payload: dict = {"v": CURSOR_VERSION, "o": spec.owner, "f": spec.filters,
                      "ob": spec.order_by, "k": sort_key_values(row, spec.order_by)}
     if compact:
-        payload["h"] = tools._task_path_hash(row["file_path"])
+        payload["h"] = _task_path_hash(row["file_path"])
     else:
         payload["p"] = row["file_path"]
     payload["l"] = row["line"]
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return tools._b64url(raw.encode("utf-8"))
+    return _b64url(raw.encode("utf-8"))
 
 
 def _valid_key_date(value: Any, *, low: bool) -> bool:
@@ -888,7 +888,7 @@ def _join_on(uid):
     from sqlalchemy import and_
     from src.models.db import NoteMetadata, NoteTask
 
-    return and_(NoteMetadata.id == NoteTask.note_id, _tools()._note_owner_predicate(uid))
+    return and_(NoteMetadata.id == NoteTask.note_id, _note_owner_predicate(uid))
 
 
 class _Filters:
@@ -1017,7 +1017,7 @@ async def _resolve_hashed(session, uid, boundary) -> bool:
 
     matches = (await session.execute(
         select(NoteMetadata.file_path).where(
-            _tools()._note_owner_predicate(uid),
+            _note_owner_predicate(uid),
             func.substr(
                 func.encode(func.sha256(func.convert_to(NoteMetadata.file_path, "UTF8")), "hex"),
                 1, 32,
@@ -1038,7 +1038,7 @@ async def _note_counts(session, uid, *, folder: str | None, path: str | None):
     from src.services.filters import folder_prefix_clause
     from src.services.tasks import TASKS_SINCE_EXTRACTION_VERSION
 
-    owner = _tools()._note_owner_predicate(uid)
+    owner = _note_owner_predicate(uid)
     not_scanned = (await session.execute(
         select(func.count()).select_from(NoteMetadata).where(
             owner, NoteMetadata.extraction_version < TASKS_SINCE_EXTRACTION_VERSION,

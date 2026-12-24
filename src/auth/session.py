@@ -121,6 +121,25 @@ current_principal: ContextVar[tuple[str, object] | None] = ContextVar(
     "current_principal", default=None
 )
 
+#: The tool whose call is in flight on this task, or `None` outside one.
+#:
+#: `_tracked` owns the lifecycle — set at the top of the wrapper, reset in the
+#: same `finally` that clears the timing holder — so a helper reached from deep
+#: inside a tool body can name the tool without every caller growing a
+#: parameter. That is what lets `_require_write` record its refusal at the one
+#: definition all nine gated call sites reach (#192): a per-caller `tool=` is
+#: eight chances to forget one and a tenth tool that silently has none.
+#:
+#: Deliberately *not* the timing holder: `_tracked` merges that holder into
+#: `usage_logs.params` verbatim, so a tool name parked there would become a
+#: `params` key, and the reserved-key rule in
+#: `docs/architecture/usage-attribution.md` exists to keep that surface
+#: enumerated. A `ContextVar` is per-task, and each MCP tool call runs in its
+#: own task, so concurrent calls cannot see each other's name.
+_current_tool_name: ContextVar[str | None] = ContextVar(
+    "_current_tool_name", default=None
+)
+
 
 # Widths of the denormalised actor columns, on `usage_logs` (migration 015) and
 # on `transfer_tokens` (migration 017). The values are truncated to them rather
