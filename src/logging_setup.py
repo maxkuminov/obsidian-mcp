@@ -613,6 +613,32 @@ def _install_access_filters() -> None:
             target.addFilter(AccessLogQueryFilter())
 
 
+class SdkPayloadFilter(logging.Filter):
+    """Withholds the text of the MCP SDK's root-logger calls.
+
+    `mcp/shared/session.py` logs through the ROOT logger: a malformed request
+    gives `Failed to validate request: <pydantic text quoting the input>` at
+    WARNING and the whole message at DEBUG, so a tool call's arguments (note
+    content) reach the log. Installed on the root logger itself, so it covers
+    every handler, the health page's error buffer included. It rewrites rather
+    than drops: the operator still sees the SDK's source line, the level and
+    the exception's class. The class comes from `sys.exc_info()` where the
+    SDK logs from an `except` block without passing `exc_info`.
+    """
+
+    WITHHELD = "mcp SDK message withheld (it may carry request content)"
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        path = (record.pathname or "").replace("\\", "/")
+        if record.name == "root" and "/mcp/" in path:
+            exc_type = (record.exc_info or sys.exc_info())[0]
+            where = f"{path.rsplit('/', 1)[-1]}:{record.lineno}"
+            record.msg = f"{self.WITHHELD} ({where}{f', {exc_type.__name__}' if exc_type else ''})"
+            record.args = ()
+            record.exc_info = record.exc_text = record.stack_info = None
+        return True
+
+
 def configure_logging(
     level: int | str | None = None, fmt: str | None = None
 ) -> logging.Handler | None:
@@ -637,6 +663,8 @@ def configure_logging(
         logging.getLogger("httpx2").setLevel(logging.WARNING)
         logging.getLogger("httpcore2").setLevel(logging.WARNING)
         root = logging.getLogger()
+        if not any(isinstance(f, SdkPayloadFilter) for f in root.filters):
+            root.addFilter(SdkPayloadFilter())
         exempt = error_log.installed_handler()
         for handler in list(root.handlers):
             if handler is exempt:

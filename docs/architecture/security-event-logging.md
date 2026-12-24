@@ -23,8 +23,13 @@ function per field family.** Everything below is why each of those is one and no
   FastAPI's `iter_route_contexts`, never a hand list) or `{unrouted}`.
   `AccessLogQueryFilter` cuts every uvicorn access and WebSocket-handshake
   target at its first `?`; the raw path stays (no route carries a secret in a
-  path). DCR refuses a non-UTF-8 `client_name` / redirect URI before the
-  database. `username_submitted` stays verbatim (64) pending a decision.
+  path). DCR refuses a `client_name` / redirect URI that is not UTF-8 or holds
+  a NUL before the database. `username_submitted` stays verbatim (64) pending a decision.
+- **The MCP SDK's root-logger lines are withheld.** Its session loop quotes a
+  malformed request, tool arguments included, at WARNING and in full at DEBUG.
+  `SdkPayloadFilter`, on the root logger itself so that it covers the health
+  page's buffer too, keeps the SDK's source line, the level and the
+  exception class, and drops the text.
 
 ## The SDK wins the import race, so the fix has to run late
 
@@ -329,7 +334,7 @@ nothing binds the request address into a ContextVar (residual R8).
 | `oauth_authorize_refused` | WARNING | `cimd_host`, `cimd_ref`, `client_id`, `client_id_submitted` (tag), `client_ip`, `reason`, `user_id`, `resource_class`, `resource_host` | every `/authorize` refusal. #357: a CIMD refusal is `client_metadata.<sub>` (`internal_id_submitted`, `url_invalid`, `url_not_canonical`, `fetch_cooldown`, `fetch_budget_exhausted`, `fetch_busy`, `ssrf_refused`, `fetch_failed`, `fetch_timeout`, `http_status`, `too_large`, `content_encoded`, `not_json`, `client_id_mismatch`, `document_invalid`, `redirect_uris_invalid`, `auth_method_unsupported`, `secret_present`, `grant_types_invalid`, `scope_invalid`, `redirect_uri_mismatch`, `metadata_changed`) behind the constant `invalid_client` 400; `client_vanished` is the sweep-won-the-race refusal. #420 added the `private_key_jwt` document rules (`jwks_uri_invalid`, `jwks_uri_cross_origin`, `jwks_inline_refused`, `signing_alg_unsupported`), the approve-time `auth_method_downgrade` (a `private_key_jwt` row whose document now says `none`, refused under the row lock or by the guarded conflict update) and the JWKS fetch and validation (`jwks_fetch_failed`, `jwks_fetch_timeout`, `jwks_http_status`, `jwks_too_large`, `jwks_content_encoded`, `jwks_ssrf_refused`, `jwks_not_json`, `jwks_invalid`, `jwks_private_key`, `jwks_no_usable_key`; admission reuses `fetch_cooldown`, `fetch_budget_exhausted`, `fetch_busy`). The closed set is `cimd.REASONS`. Never a resolved address, SSRF error text, document or JWKS byte |
 | `oauth_cross_user_client_refused` | WARNING | `actor_user_id`, `client_id`, `client_ip`, `route`, `user_id`, `resource_class`, `resource_host` | `_cross_user_client_error`, the one helper both call sites return |
 | `oauth_client_registered` | INFO | `client_id`, `client_ip`, `client_name_submitted` (tag), `count`, `registration_kind`, `scope` | DCR, after the commit; `registration_kind` is always `dcr` (#357). **Never** the client secret |
-| `oauth_client_registration_refused` | WARNING | `client_ip`, `reason` | DCR refusals. Since #456 a `client_name` or redirect URI that cannot be encoded as UTF-8 (a lone surrogate in the JSON) is refused here, with the field's existing reason and 400, before any statement — otherwise the database driver's error would quote the start of the value into the traceback. A CIMD document's name and redirect URIs get the same check (`document_invalid` / `redirect_uris_invalid`) |
+| `oauth_client_registration_refused` | WARNING | `client_ip`, `reason` | DCR refusals. Since #456 a `client_name` or redirect URI that cannot be encoded as UTF-8 (a lone surrogate in the JSON) is refused here, with the field's existing reason and 400, before any statement — otherwise the database driver's error would quote the start of the value into the traceback. A NUL is refused the same way, because PostgreSQL cannot store it and the request would end as a 500. A CIMD document's name and redirect URIs get the same check (`document_invalid` / `redirect_uris_invalid`) |
 | `oauth_grant_revoked` | INFO | `cimd_host`, `cimd_ref`, `actor_user_id`, `client_id`, `client_ip`, `count`, `grant_id`, `route`, `user_id` | each HTTP caller, after **its own** commit — never inside `revoke_grant_family` |
 | `oauth_revoke_noop` | INFO | `cimd_host`, `cimd_ref`, `client_id_submitted` (tag), `client_ip`, `reason` | RFC 7009 §2.2 — the response says nothing, so the log must. `internal_id_submitted` (#357) is a synthetic `cimd_…` id, refused before the token lookup |
 | `oauth_resource_classified` | INFO | `resource_class`, `resource_host`, `route` | `src/oauth/resource.py` (#357): the RFC 8707 classification-only record, emitted **only** on an `/authorize` or `/token` terminal path with no required outcome event — a successful consent render, the multi-user login redirect, an unhandled exception, a framework 422 (`src/main.py`'s route-aware validation handler: `GET /authorize` classified from the query only, `POST /authorize` and `/token` `unclassified_malformed` with no body read). `resource_class` is `absent` / `accepted_1`…`accepted_4` / `unexpected` / `unclassified_rate_limited` / `unclassified_malformed`; `resource_host` only for `unexpected`, a host and never a path or query |
@@ -559,8 +564,10 @@ point of logging them at that level.
   They exist only with `uvicorn.error` at DEBUG, which no deployment runs.
 * **Two channels outside the field policy** are not covered by #456: caller
   text inside an exception message rendered in a `tool_exception` `stack`
-  (an `OSError` quoting an over-long path argument), and the MCP SDK's own
-  log messages and tracebacks (an unknown prompt name). Both are follow-ups.
+  (an `OSError` quoting an over-long path argument), and the messages
+  and tracebacks of the MCP SDK's **named** loggers (an unknown tool or prompt
+  name, and the whole body of a response the server never asked for).
+  Both are follow-ups; the SDK's root-logger lines are withheld (above).
 
 * **Nothing bounds event admission** — `mcp-rate-limits` (#188/#194). Log
   retention, shipping and Loki cardinality are operator concerns.

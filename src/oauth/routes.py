@@ -622,8 +622,11 @@ async def oauth_protected_resource_mcp():
 # --- Dynamic Client Registration ---
 
 
-def _utf8_encodable(value: str) -> bool:
-    """True when `value` encodes as UTF-8 strictly (no lone surrogates)."""
+def _storable_text(value: str) -> bool:
+    """True when the database can store `value`: strict UTF-8 (no lone
+    surrogates) and no NUL, which PostgreSQL text refuses."""
+    if "\x00" in value:
+        return False
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
@@ -651,8 +654,10 @@ async def register_client(request: Request):
     # A JSON body can carry an unpaired surrogate (`"\ud800"`), which the
     # database driver refuses with an error whose text quotes the start of the
     # argument — a channel into the log that no field policy covers (#456 D5).
-    # Refused here, with the field's existing refusal, before any statement.
-    if not _utf8_encodable(client_name):
+    # A NUL quotes nothing, but PostgreSQL refuses it and the request would
+    # end as a 500. Both are refused here, with the field's existing refusal,
+    # before any statement.
+    if not _storable_text(client_name):
         _registration_refused(request, "invalid_client_metadata")
         return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
     if (
@@ -668,7 +673,7 @@ async def register_client(request: Request):
         return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
     # #456 D5, as for `client_name`. `scope` needs no such check: the closed
     # set `_validate_scope` accepts already refuses it before the database.
-    if not all(_utf8_encodable(uri) for uri in redirect_uris):
+    if not all(_storable_text(uri) for uri in redirect_uris):
         _registration_refused(request, "invalid_redirect_uri")
         return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
 

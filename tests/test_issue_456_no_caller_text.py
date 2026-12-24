@@ -318,6 +318,16 @@ def test_a_registered_client_name_is_tagged(monkeypatch, captured):
             "invalid_redirect_uri",
         ),
         (
+            {"client_name": CANARY + "\x00", "redirect_uris": ["https://c.example/cb"]},
+            "invalid_client_metadata",
+            "invalid_client_metadata",
+        ),
+        (
+            {"client_name": "ok", "redirect_uris": [f"https://c.example/{CANARY}\x00"]},
+            "invalid_redirect_uri",
+            "invalid_redirect_uri",
+        ),
+        (
             {
                 "client_name": "ok",
                 "redirect_uris": ["https://c.example/cb"],
