@@ -52,6 +52,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config import settings
 from src.models.db import NoteMetadata, User
 from src.services import empty_prune, vault_overlap
+from src.services.owner_scope import _note_owner_predicate
 from src.services.transfer import canonical_vault_root
 
 logger = logging.getLogger(__name__)
@@ -221,12 +222,7 @@ async def resolve_target(session: AsyncSession, scope: int | None) -> Target:
 
 async def indexed_note_count(session: AsyncSession, scope: int | None) -> int:
     """How many indexed notes the scope holds — what a confirmed pass deletes."""
-    stmt = select(func.count(NoteMetadata.id))
-    stmt = (
-        stmt.where(NoteMetadata.user_id.is_(None))
-        if scope is None
-        else stmt.where(NoteMetadata.user_id == scope)
-    )
+    stmt = select(func.count(NoteMetadata.id)).where(_note_owner_predicate(scope))
     return int((await session.execute(stmt)).scalar() or 0)
 
 

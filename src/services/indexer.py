@@ -98,6 +98,7 @@ from src.services.tasks import (
 )
 from src.services.conflict_copies import is_conflict_copy
 from src.services.note_hash import canonical_note_text_strict, text_hash
+from src.services.owner_scope import _note_owner_predicate
 from src.services import vault_overlap
 from src.services.transfer import canonical_vault_root
 from src.services.vault import (
@@ -2957,9 +2958,7 @@ def _owner_scoped_rows_stmt(user_id: int | None, *, with_id: bool):
         # carried on every row (one value per statement).
         columns.append(func.statement_timestamp().label("scan_clock"))
     stmt = select(*columns)
-    if user_id is None:
-        return stmt.where(NoteMetadata.user_id.is_(None))
-    return stmt.where(NoteMetadata.user_id == user_id)
+    return stmt.where(_note_owner_predicate(user_id))
 
 
 def _stat_params(stat: StatTuple | None) -> dict:
@@ -4223,10 +4222,7 @@ async def _index_vault_attempt(
             del_stmt = delete(NoteMetadata).where(
                 NoteMetadata.file_path.in_(deleted_paths)
             )
-            if user_id is None:
-                del_stmt = del_stmt.where(NoteMetadata.user_id.is_(None))
-            else:
-                del_stmt = del_stmt.where(NoteMetadata.user_id == user_id)
+            del_stmt = del_stmt.where(_note_owner_predicate(user_id))
             await session.execute(del_stmt)
             logger.info(f"Removed {len(deleted_paths)} deleted notes{log_suffix}")
 
@@ -4851,10 +4847,7 @@ async def _update_links_for_changed(
     bodies = path_to_content if path_to_content is not None else {}
     # Build vault_index once for the entire pass — scoped to this user when set.
     vi_stmt = select(NoteMetadata.file_path, NoteMetadata.id)
-    if user_id is None:
-        vi_stmt = vi_stmt.where(NoteMetadata.user_id.is_(None))
-    else:
-        vi_stmt = vi_stmt.where(NoteMetadata.user_id == user_id)
+    vi_stmt = vi_stmt.where(_note_owner_predicate(user_id))
     rows = (await session.execute(vi_stmt)).all()
     vault_index = build_vault_index([(r.file_path, r.id) for r in rows])
     paths_to_id: dict[str, int] = vault_index["paths"]
@@ -5197,10 +5190,7 @@ async def _update_tasks_for_changed(
         # which the caller restarts without reaching here). Read the same map
         # it would have, in this transaction, rather than trust that.
         stmt = select(NoteMetadata.file_path, NoteMetadata.id)
-        if user_id is None:
-            stmt = stmt.where(NoteMetadata.user_id.is_(None))
-        else:
-            stmt = stmt.where(NoteMetadata.user_id == user_id)
+        stmt = stmt.where(_note_owner_predicate(user_id))
         paths_to_id = {r.file_path: r.id for r in (await session.execute(stmt)).all()}
 
     total_rows = 0
@@ -5475,19 +5465,13 @@ async def _link_backfill_pinned(
             select(func.count(NoteLink.id))
             .join(NoteMetadata, NoteLink.source_note_id == NoteMetadata.id)
         )
-        if user_id is None:
-            existing_stmt = existing_stmt.where(NoteMetadata.user_id.is_(None))
-        else:
-            existing_stmt = existing_stmt.where(NoteMetadata.user_id == user_id)
+        existing_stmt = existing_stmt.where(_note_owner_predicate(user_id))
         existing = (await session.execute(existing_stmt)).scalar() or 0
         if existing > 0:
             return
 
         rows_stmt = select(NoteMetadata.id, NoteMetadata.file_path)
-        if user_id is None:
-            rows_stmt = rows_stmt.where(NoteMetadata.user_id.is_(None))
-        else:
-            rows_stmt = rows_stmt.where(NoteMetadata.user_id == user_id)
+        rows_stmt = rows_stmt.where(_note_owner_predicate(user_id))
         rows = (await session.execute(rows_stmt)).all()
         if not rows:
             return
@@ -7632,10 +7616,7 @@ async def _rebuild_tsvectors_pinned(
         NoteMetadata.file_path,
         NoteMetadata.content_hash,
     )
-    if user_id is None:
-        rows_stmt = rows_stmt.where(NoteMetadata.user_id.is_(None))
-    else:
-        rows_stmt = rows_stmt.where(NoteMetadata.user_id == user_id)
+    rows_stmt = rows_stmt.where(_note_owner_predicate(user_id))
     rows = (await session.execute(rows_stmt)).all()
     logger.info(f"Rebuilding tsvectors for {len(rows)} notes{log_suffix}")
 

@@ -6,17 +6,14 @@ text, or a typed `QueryRefusal` (`response_cap_too_small`) when not even one
 abbreviated row (or, for the agenda, the section skeleton) fits.
 
 **The #350 structure is reused, not copied.** The header's #350 tokens come
-from `tools.render_task_header`, full rows from `tools.render_task_row`, the
-abbreviated first row from `tools.render_abbreviated_task_row`, the closing
-notice from `tools.render_incomplete_notice`, and every note-controlled field
-goes through `tools._one_line` / `tools._escape_task_path`. The id token
+from `render_task_header`, full rows from `render_task_row`, the
+abbreviated first row from `render_abbreviated_task_row`, the closing
+notice from `render_incomplete_notice`, and every note-controlled field
+goes through `_one_line` / `_escape_task_path`. The id token
 (` — id <id>`, D12) is inserted after `path:line` by handing those renderers
 the line slot as `"<line> — id <id>"` — the only place they interpolate
 `row["line"]` — so every other byte of a #350 row is unchanged and `text:`
 stays last.
-
-`tools` is imported as a module and read at call time, so `tools.py` may
-import this module (lazily or at top level) without an import cycle.
 
 **Nothing is silent.** Line 1 always states the #350 counts plus
 `task ids pending`; the query line states the timezone, today, every resolved
@@ -28,6 +25,7 @@ from __future__ import annotations
 import datetime
 import json
 
+from src.config import TASK_TEXT_MAX_CHARS
 from src.services import task_line, task_rule
 from src.services.task_query import (
     AGENDA_SECTIONS,
@@ -39,6 +37,14 @@ from src.services.task_query import (
     TaskPage,
     encode_cursor,
     pending_v5_filters,
+)
+from src.services.text_tokens import (
+    LIST_TASKS_ECHO_MAX,
+    _cut_escaped_path,
+    _echo,
+    _echo_path,
+    _escape_task_path,
+    _one_line,
 )
 
 # ── fixed bounds (each pinned by `tests/test_task_render.py`) ────────────────
@@ -108,10 +114,113 @@ CAP_SETTING = "MAX_READ_RESPONSE_CHARS"
 SCOPE_TAIL = "with this call's folder, tags, exclude_tags and scope"
 
 
-def _t():
-    from src.mcp_server import tools
+#: The path of an abbreviated row may use the room left for path and text
+#: minus this much, so some text always shows.
+_ABBREVIATED_TEXT_RESERVE = 40
 
-    return tools
+
+def render_task_header(*, status: str, folder: str | None, due_by: str | None,
+                       scheduled_by: str | None, tags: list[str] | None,
+                       shown: int, more: bool, not_scanned: int, failed: int,
+                       capped: int, cut_tags: int | None) -> str:
+    parts = [f"Tasks — status: {status}"]
+    if folder:
+        parts.append(f"folder: {_echo_path(folder)}")
+    if due_by:
+        parts.append(f"due by: {_echo(due_by)}")
+    if scheduled_by:
+        parts.append(f"scheduled by: {_echo(scheduled_by)}")
+    if tags:
+        parts.append(f"tags: {_echo(' '.join('#' + t for t in tags))}")
+    parts += [
+        f"shown: {shown}",
+        f"more: {'yes' if more else 'no'}",
+        f"not yet scanned for tasks: {not_scanned} notes",
+        f"tasks could not be indexed: {failed} notes",
+        f"over the task cap: {capped} notes",
+    ]
+    if cut_tags is not None:
+        parts.append(f"tasks with cut tags: {cut_tags}")
+    return " — ".join(parts)
+
+
+def render_incomplete_notice(not_scanned: int, failed: int) -> str | None:
+    """The closing notice when the list is known to be incomplete."""
+    reasons = []
+    if not_scanned:
+        reasons.append("notes not yet scanned for tasks")
+    if failed:
+        reasons.append("tasks that could not be indexed")
+    if not reasons:
+        return None
+    # Short on purpose: it is reserved before any row at the 1,000 minimum
+    # cap (design D7); the counts are in the header.
+    return "Incomplete list: " + " and ".join(reasons) + "."
+
+
+def _task_fields(row) -> list[str]:
+    fields = []
+    for label, value in (("due", row["due"]), ("scheduled", row["scheduled"]),
+                         ("start", row["start"]), ("done", row["done_on"])):
+        if value is not None:
+            fields.append(f"{label} {value.isoformat()}")
+    if row["priority"]:
+        fields.append(f"priority {row['priority']}")
+    return fields
+
+
+def render_task_row(row) -> str:
+    """One server-authored line for one task (design D7)."""
+    head = f"- [{row['status_char']}] `{_escape_task_path(row['file_path'])}`:{row['line']}"
+    parts = [head, *_task_fields(row)]
+    if row["tags"]:
+        parts.append("tags " + " ".join("#" + _one_line(t) for t in row["tags"]))
+    if row["tags_cut"]:
+        parts.append("tags cut")
+    if row["heading_path"]:
+        parts.append(f"under: {_one_line(row['heading_path'])}")
+    label = (f"text (cut at {TASK_TEXT_MAX_CHARS} chars):" if row["text_cut"]
+             else "text:")
+    parts.append(f"{label} {_one_line(row['text'])}")
+    return " — ".join(parts)
+
+
+def render_abbreviated_task_row(row, room: int) -> str:
+    """A first row that does not fit in full (design D7): dates and priority
+    kept, tags and heading dropped with a note, text cut to the room, the path
+    cut around `…` only when it alone cannot fit. Ends `— abbreviated`."""
+    notes = []
+    if row["tags"] or row["tags_cut"]:
+        notes.append("tags omitted")
+    if row["tags_cut"]:
+        # Never let an abbreviated row hide that the stored tags are
+        # incomplete (Codex round 1).
+        notes.append("tags cut")
+    if row["heading_path"]:
+        notes.append("heading omitted")
+    escaped = _escape_task_path(row["file_path"])
+    marker = f"- [{row['status_char']}] "
+    line_part = f"`:{row['line']}"
+    fields = _task_fields(row)
+
+    def assemble(path_shown: str, path_cut: bool, text_shown: str, text_cut: bool) -> str:
+        parts = [marker + "`" + path_shown + line_part, *fields, *notes]
+        if path_cut:
+            parts.append("path cut")
+        label = "text (cut):" if text_cut else "text:"
+        parts.append(f"{label} {text_shown}")
+        parts.append("abbreviated")
+        return " — ".join(parts)
+
+    text = _one_line(row["text"])
+    skeleton = len(assemble("", True, "", True))
+    path_and_text = max(room - skeleton, 0)
+    path_cut = len(escaped) > path_and_text - _ABBREVIATED_TEXT_RESERVE
+    path_shown = (_cut_escaped_path(row["file_path"], max(path_and_text - _ABBREVIATED_TEXT_RESERVE, 3))
+                  if path_cut else escaped)
+    text_room = max(room - len(assemble(path_shown, path_cut, "", True)), 0)
+    text_cut = bool(row["text_cut"]) or len(text) > text_room
+    return assemble(path_shown, path_cut, text[:text_room], text_cut)
 
 
 def _cut(value: str, limit: int) -> str:
@@ -155,7 +264,7 @@ def _with_id_slot(row: dict, extra: str = "") -> dict:
 
 def render_full_row(row: dict) -> str:
     """D12 `detail="full"`: the #350 row with ` — id <id>` after `path:line`."""
-    return _t().render_task_row(_with_id_slot(row))
+    return render_task_row(_with_id_slot(row))
 
 
 def _has_context(row: dict) -> bool:
@@ -166,10 +275,9 @@ def render_context_lines(row: dict) -> list[str]:
     """D12 `context=true`: each stored context line as `    ┆ ` + the line on
     one line; `    ┆ (context cut)` when the stored context was cut. A line
     can never begin with `- [`."""
-    one_line = _t()._one_line
     out = []
     for raw in (row.get("context") or "").split("\n"):
-        shown = one_line(raw)
+        shown = _one_line(raw)
         if shown:
             out.append(CONTEXT_PREFIX + shown)
     if row.get("context_cut"):
@@ -178,8 +286,7 @@ def render_context_lines(row: dict) -> list[str]:
 
 
 def _brief_tags(tags: list[str] | None, cut: bool) -> str:
-    one_line = _t()._one_line
-    tokens = ["#" + one_line(t) for t in (tags or [])]
+    tokens = ["#" + _one_line(t) for t in (tags or [])]
     for k in range(len(tokens), -1, -1):
         hidden = len(tokens) - k
         parts = tokens[:k]
@@ -194,7 +301,7 @@ def _brief_tags(tags: list[str] | None, cut: bool) -> str:
 
 
 def _brief_desc(row: dict) -> str:
-    desc = _t()._one_line(task_line.description_region(row["text"] or ""))
+    desc = _one_line(task_line.description_region(row["text"] or ""))
     if len(desc) > BRIEF_DESC_MAX:
         return desc[: BRIEF_DESC_MAX - 1] + "…"
     if row.get("text_cut"):
@@ -206,9 +313,8 @@ def render_brief_row(row: dict) -> str:
     """D12 `detail="brief"`: `- [s] <id> \\`<path>\\`:<line> — <dates> — p:<priority>
     — <tags> — <desc>`. At most `BRIEF_ROW_MAX` characters plus the escaped
     path, which is never cut here. A row without an id shows `(id pending)`."""
-    tools = _t()
     tid = task_id(row) or "(id pending)"
-    head = f"- [{row['status_char']}] {tid} `{tools._escape_task_path(row['file_path'])}`:{row['line']}"
+    head = f"- [{row['status_char']}] {tid} `{_escape_task_path(row['file_path'])}`:{row['line']}"
     parts = [head]
     dates = " ".join(
         f"{label} {value.isoformat()}"
@@ -234,7 +340,7 @@ def render_abbreviated_row(row: dict, room: int, *, context_omitted: bool = Fals
     and, when context was asked for and the row has some, `— context
     omitted`."""
     extra = " — context omitted" if context_omitted else ""
-    return _t().render_abbreviated_task_row(_with_id_slot(row, extra), room)
+    return render_abbreviated_task_row(_with_id_slot(row, extra), room)
 
 
 # ── list_tasks header ────────────────────────────────────────────────────────
@@ -254,7 +360,7 @@ def _header_line1(page: TaskPage, *, shown: int, more: bool, line_max: int) -> s
     scheduled_by = n.dates.get("scheduled_by")
 
     def build(folder: str | None) -> str:
-        line = _t().render_task_header(
+        line = render_task_header(
             status=n.status, folder=folder,
             due_by=due_by.given if due_by else None,
             scheduled_by=scheduled_by.given if scheduled_by else None,
@@ -284,7 +390,7 @@ def _header_line1(page: TaskPage, *, shown: int, more: bool, line_max: int) -> s
 
 
 def _legacy_echo_max() -> int:
-    return _t().LIST_TASKS_ECHO_MAX
+    return LIST_TASKS_ECHO_MAX
 
 
 def _tz_part(timezone: str, unavailable: bool) -> str:
@@ -294,13 +400,12 @@ def _tz_part(timezone: str, unavailable: bool) -> str:
 def _names_part(label: str, names: tuple[str, ...], room: int) -> str:
     """`<label>: N [a, b +K more]`, listing names (each cut at 32) while the
     part stays within `room`; the count is always present."""
-    tools = _t()
     base = f"{label}: {len(names)}"
     if not names:
         return base
     shown: list[str] = []
     for i, name in enumerate(names):
-        candidate = shown + [tools._echo_path(name, QUERY_ECHO_MAX)]
+        candidate = shown + [_echo_path(name, QUERY_ECHO_MAX)]
         rest = len(names) - len(candidate)
         part = f"{base} [{', '.join(candidate)}{f' +{rest} more' if rest else ''}]"
         if len(part) > room:
@@ -326,7 +431,6 @@ def _query_line(page: TaskPage, *, line_max: int = QUERY_LINE_MAX,
     """`render_query_line` with a smaller line or echo bound: an empty page
     whose header would not fit the response cap shortens its echoes instead
     of being refused (the mandatory parts are never cut)."""
-    tools = _t()
     n = page.args
     ex = page.exclusions
 
@@ -346,14 +450,14 @@ def _query_line(page: TaskPage, *, line_max: int = QUERY_LINE_MAX,
             if value is not None:
                 parts.append(f"{name}: {'true' if value else 'false'}")
         if n.text is not None:
-            parts.append(f"text: {_cut(tools._one_line(n.text), echo_max)}")
+            parts.append(f"text: {_cut(_one_line(n.text), echo_max)}")
         if n.priority:
             parts.append(f"priority: {_cut(','.join(n.priority), echo_max)}")
         if n.exclude_tags:
             parts.append(
                 f"exclude_tags: {_cut(' '.join('#' + t for t in n.exclude_tags), echo_max)}")
         if n.path is not None:
-            parts.append(f"path: {tools._echo_path(n.path, echo_max)}")
+            parts.append(f"path: {_echo_path(n.path, echo_max)}")
         parts.append(f"scope: {ex.scope}")
         parts.append(f"excluded by scope: {ex.excluded} tasks")
         return parts
@@ -412,16 +516,15 @@ def _rule_cost(rule: RuleCounts | None) -> int:
 
 def render_task_notice(page: TaskPage) -> str | None:
     """The closing incomplete-list notice. Byte-identical to #350's
-    (`tools.render_incomplete_notice`) unless this call uses a filter that a
+    (`render_incomplete_notice`) unless this call uses a filter that a
     row awaiting the version-5 backfill can only approximate (`text`,
     `recurring` — `task_query.pending_v5_filters`) while such rows exist
     among the matches of every other filter: then it names those filters,
     and that the next index pass fixes it (the count is line 1's
     `task ids pending`). Never silent."""
-    tools = _t()
     pending = pending_v5_filters(page.args) if page.ids_pending else []
     if not pending:
-        return tools.render_incomplete_notice(page.not_scanned, page.failed)
+        return render_incomplete_notice(page.not_scanned, page.failed)
     # Short on purpose: it is reserved before any row, and the counts are
     # in line 1 (`task ids pending`). At most 120 characters.
     reasons = []
@@ -455,7 +558,6 @@ def render_list_tasks(page: TaskPage, *, budget: int) -> str | QueryRefusal:
     version-2 `next:` cursor from the last row actually rendered. A first row
     that does not fit is abbreviated; when not even that fits — or the
     header alone does not — the result is `response_cap_too_small`."""
-    tools = _t()
     n = page.args
     worst_header = render_header_line1(page, shown=999, more=True)
     qline = render_query_line(page) if page.query_line else None
@@ -584,13 +686,12 @@ COMPACT_CURSOR_MAX = FOOTER_MAX - len("next: ")
 
 
 def render_agenda_header(page: AgendaPage) -> str:
-    tools = _t()
     date = (f"{page.date_given}={page.date.isoformat()}" if page.date_relative
             else page.date.isoformat())
     parts = [f"Agenda — {_tz_part(page.timezone, page.timezone_unavailable)}",
              f"date: {date}", f"days: {page.days}"]
     if page.folder:
-        parts.append(f"folder: {tools._echo_path(page.folder, QUERY_ECHO_MAX)}")
+        parts.append(f"folder: {_echo_path(page.folder, QUERY_ECHO_MAX)}")
     if page.tags:
         parts.append(f"tags: {_cut(' '.join('#' + t for t in page.tags), QUERY_ECHO_MAX)}")
     if page.exclude_tags:
@@ -623,10 +724,9 @@ def render_task_agenda(page: AgendaPage, *, budget: int) -> str | QueryRefusal:
     minimum = AGENDA_MIN_BUDGET if page.rule is None else AGENDA_WITH_RULE_MIN_BUDGET
     if budget < minimum:
         return cap_refusal(budget, minimum, what="task_agenda")
-    tools = _t()
     header = render_agenda_header(page)
     rline = render_rule_line(page.rule) if page.rule is not None else None
-    notice = tools.render_incomplete_notice(page.not_scanned, page.failed)
+    notice = render_incomplete_notice(page.not_scanned, page.failed)
     d, days = page.date, page.days
 
     def minimal(section: AgendaSection) -> int:

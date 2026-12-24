@@ -54,6 +54,7 @@ from src.services import refusals
 from src.services import task_line as tl_mod
 from src.services import task_rule
 from src.services.links import BODY, mask_code, unmatched_indented_openers
+from src.services.owner_scope import _note_owner_predicate
 from src.services.task_line import (
     CANCELLED,
     CREATED,
@@ -2536,11 +2537,8 @@ async def duplicate_scan(session, uid, settings, norm: str, terms: Sequence[str]
     # exact duplicate may take (`Plan.dup_norms`); otherwise `norm` alone.
     keys = list(dict.fromkeys(
         [key] + [tl_mod.description_key(n) for n in extra_norms]))
-    # The one owner mapping (`tools._note_owner_predicate`, the predicate
-    # `list_tasks` joins under), imported at call time like `task_query` does.
-    from src.mcp_server import tools as _tools
-
-    owner = _tools._note_owner_predicate(uid)
+    # The one owner mapping, the predicate `list_tasks` joins under.
+    owner = _note_owner_predicate(uid)
     from src.services.task_query import scope_clause
 
     # The listing's own default-scope predicate (D12/D14): a note `list_tasks`

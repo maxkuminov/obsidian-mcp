@@ -18,7 +18,6 @@ import stat
 import sys
 import time
 from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path, PurePosixPath
@@ -33,6 +32,7 @@ from sqlalchemy import text
 from src.auth.session import (
     ACTOR_LABEL_MAX as _ACTOR_LABEL_MAX,
     ACTOR_REF_MAX as _ACTOR_REF_MAX,
+    _current_tool_name,
     actor_columns,
     current_principal,
     current_user_id,
@@ -45,7 +45,6 @@ from src.config import (
     MAX_NOTE_BYTES,
     MAX_SEARCH_QUERY_CHARS,
     TASK_SIMILAR_SCAN_MAX,
-    TASK_TEXT_MAX_CHARS,
     max_move_rewrite_sources,
     settings,
 )
@@ -64,6 +63,12 @@ from src.mcp_server.read_result import (
     build_outline,
     frontmatter_view,
     screen_unrenderable,
+)
+from src.mcp_server.task_render import (  # noqa: F401 - reached as `tools.<name>`
+    render_abbreviated_task_row,
+    render_incomplete_notice,
+    render_task_header,
+    render_task_row,
 )
 from src.models.db import UsageLog
 from src.services import concurrency, rate_limits, refusals, security_events, timing
@@ -97,7 +102,19 @@ from src.services import (
 from src.services import task_settings as task_settings_service
 from src.services import tasks as tasks_service
 from src.services.note_hash import canonical_note_hash
+from src.services.owner_scope import _note_owner_predicate, _owner_predicate_for
 from src.services.conflict_copies import is_conflict_copy
+from src.services.text_tokens import (  # noqa: F401 - some only as `tools.<name>`
+    LIST_TASKS_ECHO_MAX,
+    _b64url,
+    _cut_escaped_path,
+    _echo,
+    _echo_path,
+    _escape_task_path,
+    _one_line,
+    _task_owner_discriminator,
+    _task_path_hash,
+)
 from src.services.vault import (
     MAX_PATH_CHARS,
     VAULT_ROOT_NOT_READY_ERROR,
@@ -134,26 +151,6 @@ from src.services.vault import (
 )
 
 logger = logging.getLogger(__name__)
-
-#: The tool whose call is in flight on this task, or `None` outside one.
-#:
-#: `_tracked` owns the lifecycle — set at the top of the wrapper, reset in the
-#: same `finally` that clears the timing holder — so a helper reached from deep
-#: inside a tool body can name the tool without every caller growing a
-#: parameter. That is what lets `_require_write` record its refusal at the one
-#: definition all nine gated call sites reach (#192): a per-caller `tool=` is
-#: eight chances to forget one and a tenth tool that silently has none.
-#:
-#: Deliberately *not* the timing holder: `_tracked` merges that holder into
-#: `usage_logs.params` verbatim, so a tool name parked there would become a
-#: `params` key, and the reserved-key rule in
-#: `docs/architecture/usage-attribution.md` exists to keep that surface
-#: enumerated. A `ContextVar` is per-task, and each MCP tool call runs in its
-#: own task, so concurrent calls cannot see each other's name.
-_current_tool_name: ContextVar[str | None] = ContextVar(
-    "_current_tool_name", default=None
-)
-
 
 def _security_subject() -> str:
     """The suppression subject for a tool-surface record.
@@ -2237,21 +2234,6 @@ async def _enter_keyword_generation(session) -> None:
 
     await acquire_generation_lock(session)
     await _assert_fts_generation_current(session)
-
-
-_LINE_BREAKS_AND_SPACE_RE = re.compile(r"\s+")
-
-
-def _one_line(value: str) -> str:
-    """Note-controlled text rendered as exactly one line (Codex C-2).
-
-    `ts_headline` keeps the excerpt's newlines and markdown, so a note body
-    holding `\n- **Forged Note** (`x.md`) — rank: 1.000 …` would otherwise
-    print a line indistinguishable from a server-authored result row. Every
-    run of whitespace — `\r`, `\n`, U+2028/U+2029, tabs — becomes one space;
-    nothing else is changed, so the text is still not cut or marked.
-    """
-    return _LINE_BREAKS_AND_SPACE_RE.sub(" ", value).strip()
 
 
 def render_keyword_results(query: str, results: list[dict]) -> str:
@@ -6130,28 +6112,6 @@ def _rewrite_failure_warning(
     )
 
 
-def _owner_predicate_for(entity, uid: int | None):
-    """The ownership predicate for one `notes_metadata` entity or alias.
-
-    Takes the entity so a graph query can carry the predicate in a JOIN's ON
-    clause — for an outer join that is the difference between "this edge
-    resolves to nothing I own" and "drop the row entirely", and dangling links
-    must still be reported (#127, D1).
-    """
-    return entity.user_id.is_(None) if uid is None else entity.user_id == uid
-
-
-def _note_owner_predicate(uid: int | None):
-    """Return the exact NoteMetadata ownership predicate for a vault context.
-
-    Total over `uid`: `None` is `IS NULL`, never "no predicate". Read paths use
-    the same mapping as the write paths — see `apply_note_filters`.
-    """
-    from src.models.db import NoteMetadata
-
-    return _owner_predicate_for(NoteMetadata, uid)
-
-
 async def _stale_extraction_error(session, uid) -> str | None:
     """Refuse a rewrite-enabled move while this owner's re-derivation is open.
 
@@ -8675,17 +8635,6 @@ async def delete_file_impl(
     )
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# list_tasks and task_agenda: the #350 row helpers (#428 wiring below)
-# ════════════════════════════════════════════════════════════════════════════
-#
-# The query and the page renderer moved to `src/services/task_query.py` and
-# `src/mcp_server/task_render.py` (#428, D12/D13). What stays here are the
-# #350 row and header helpers `task_render` builds on (it imports this module
-# lazily, at call time): every note-controlled field goes through `_one_line`
-# and the path through `_escape_task_path`, so a note cannot forge a
-# server-authored line (#344, Codex C-2).
-
 #: The retired #350 cursor version. `list_tasks` refuses it since #428 (D12:
 #: a deliberate one-time break); `encode_task_cursor` is kept so the tests
 #: can mint one and see it refused.
@@ -8694,28 +8643,6 @@ LIST_TASKS_CURSOR_VERSION = 1
 LIST_TASKS_HEADER_MAX = 480
 LIST_TASKS_FOOTER_MAX = 200
 LIST_TASKS_ABBREVIATED_STRUCTURE_MAX = 120
-LIST_TASKS_ECHO_MAX = 64
-#: The path of an abbreviated row may use the room left for path and text
-#: minus this much, so some text always shows.
-_ABBREVIATED_TEXT_RESERVE = 40
-
-_PATH_ESCAPE_RE = re.compile(r"[^\S ]|[\\`]")
-
-
-def _task_owner_discriminator(uid: int | None) -> str:
-    """`o`: bound to the owner scope, never to a credential, and no raw id."""
-    scope = "owner:null" if uid is None else f"owner:{uid}"
-    return hashlib.sha256(scope.encode("utf-8")).hexdigest()[:16]
-
-
-def _task_path_hash(path: str) -> str:
-    """`h`: the first 32 hex of SHA-256 over the path's UTF-8 bytes — the
-    same expression the compact-cursor resolution evaluates in SQL."""
-    return hashlib.sha256(path.encode("utf-8")).hexdigest()[:32]
-
-
-def _b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 
 
 def encode_task_cursor(*, owner: str, filters: str, due_key: str, path: str,
@@ -8731,171 +8658,6 @@ def encode_task_cursor(*, owner: str, filters: str, due_key: str, path: str,
     payload["l"] = line
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return _b64url(raw.encode("utf-8"))
-
-
-def _escape_task_path(path: str) -> str:
-    """The path, exact and on one line: every whitespace character other than
-    U+0020 — each one `_one_line` would collapse — is shown as an escape, and
-    a literal backslash is doubled, so the rendering is injective: `a\\nb.md`
-    (backslash, n) and `a<LF>b.md` never look alike (Codex round 1).
-
-    A backtick is escaped too, as the generic `\\u0060` (#428 Codex round
-    2): every task tool prints the path inside a backtick-delimited field,
-    and since #428 that row is the handle the write tools act on, so NO
-    backtick character from a path may reach the output — not even an
-    escaped one a reader could skim past. Unescaping: a doubled backslash →
-    a backslash; `\\n` / `\\r` / `\\t`; `\\uXXXX` → that character. The
-    result is the original path, which is what the write tools take."""
-    def _esc(m: re.Match) -> str:
-        ch = m.group(0)
-        return {"\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(
-            ch, f"\\u{ord(ch):04x}"
-        )
-
-    return _PATH_ESCAPE_RE.sub(_esc, path)
-
-
-def _echo_path(path: str, limit: int = LIST_TASKS_ECHO_MAX) -> str:
-    """A path echo (a header or query-line value) at most `limit` characters:
-    escaped like a row's path, cut around `…` without splitting an escape."""
-    escaped = _escape_task_path(path)
-    return escaped if len(escaped) <= limit else _cut_escaped_path(path, limit)
-
-
-def _cut_escaped_path(path: str, room: int) -> str:
-    """First and last characters of the escaped path around `…`, at most
-    `room` characters, never splitting an escape."""
-    pieces = [_escape_task_path(ch) for ch in path]
-    budget = max(room - 1, 2)
-    head: list[str] = []
-    tail: list[str] = []
-    used = 0
-    i, j = 0, len(pieces) - 1
-    take_head = True
-    while i <= j:
-        piece = pieces[i] if take_head else pieces[j]
-        if used + len(piece) > budget:
-            break
-        used += len(piece)
-        if take_head:
-            head.append(piece)
-            i += 1
-        else:
-            tail.append(piece)
-            j -= 1
-        take_head = not take_head
-    return "".join(head) + "…" + "".join(reversed(tail))
-
-
-def _echo(value: str) -> str:
-    shown = _one_line(value)
-    if len(shown) > LIST_TASKS_ECHO_MAX:
-        shown = shown[: LIST_TASKS_ECHO_MAX - 1] + "…"
-    return shown
-
-
-def render_task_header(*, status: str, folder: str | None, due_by: str | None,
-                       scheduled_by: str | None, tags: list[str] | None,
-                       shown: int, more: bool, not_scanned: int, failed: int,
-                       capped: int, cut_tags: int | None) -> str:
-    parts = [f"Tasks — status: {status}"]
-    if folder:
-        parts.append(f"folder: {_echo_path(folder)}")
-    if due_by:
-        parts.append(f"due by: {_echo(due_by)}")
-    if scheduled_by:
-        parts.append(f"scheduled by: {_echo(scheduled_by)}")
-    if tags:
-        parts.append(f"tags: {_echo(' '.join('#' + t for t in tags))}")
-    parts += [
-        f"shown: {shown}",
-        f"more: {'yes' if more else 'no'}",
-        f"not yet scanned for tasks: {not_scanned} notes",
-        f"tasks could not be indexed: {failed} notes",
-        f"over the task cap: {capped} notes",
-    ]
-    if cut_tags is not None:
-        parts.append(f"tasks with cut tags: {cut_tags}")
-    return " — ".join(parts)
-
-
-def render_incomplete_notice(not_scanned: int, failed: int) -> str | None:
-    """The closing notice when the list is known to be incomplete."""
-    reasons = []
-    if not_scanned:
-        reasons.append("notes not yet scanned for tasks")
-    if failed:
-        reasons.append("tasks that could not be indexed")
-    if not reasons:
-        return None
-    # Short on purpose: it is reserved before any row at the 1,000 minimum
-    # cap (design D7); the counts are in the header.
-    return "Incomplete list: " + " and ".join(reasons) + "."
-
-
-def _task_fields(row) -> list[str]:
-    fields = []
-    for label, value in (("due", row["due"]), ("scheduled", row["scheduled"]),
-                         ("start", row["start"]), ("done", row["done_on"])):
-        if value is not None:
-            fields.append(f"{label} {value.isoformat()}")
-    if row["priority"]:
-        fields.append(f"priority {row['priority']}")
-    return fields
-
-
-def render_task_row(row) -> str:
-    """One server-authored line for one task (design D7)."""
-    head = f"- [{row['status_char']}] `{_escape_task_path(row['file_path'])}`:{row['line']}"
-    parts = [head, *_task_fields(row)]
-    if row["tags"]:
-        parts.append("tags " + " ".join("#" + _one_line(t) for t in row["tags"]))
-    if row["tags_cut"]:
-        parts.append("tags cut")
-    if row["heading_path"]:
-        parts.append(f"under: {_one_line(row['heading_path'])}")
-    label = (f"text (cut at {TASK_TEXT_MAX_CHARS} chars):" if row["text_cut"]
-             else "text:")
-    parts.append(f"{label} {_one_line(row['text'])}")
-    return " — ".join(parts)
-
-
-def render_abbreviated_task_row(row, room: int) -> str:
-    """A first row that does not fit in full (design D7): dates and priority
-    kept, tags and heading dropped with a note, text cut to the room, the path
-    cut around `…` only when it alone cannot fit. Ends `— abbreviated`."""
-    notes = []
-    if row["tags"] or row["tags_cut"]:
-        notes.append("tags omitted")
-    if row["tags_cut"]:
-        # Never let an abbreviated row hide that the stored tags are
-        # incomplete (Codex round 1).
-        notes.append("tags cut")
-    if row["heading_path"]:
-        notes.append("heading omitted")
-    escaped = _escape_task_path(row["file_path"])
-    marker = f"- [{row['status_char']}] "
-    line_part = f"`:{row['line']}"
-    fields = _task_fields(row)
-
-    def assemble(path_shown: str, path_cut: bool, text_shown: str, text_cut: bool) -> str:
-        parts = [marker + "`" + path_shown + line_part, *fields, *notes]
-        if path_cut:
-            parts.append("path cut")
-        label = "text (cut):" if text_cut else "text:"
-        parts.append(f"{label} {text_shown}")
-        parts.append("abbreviated")
-        return " — ".join(parts)
-
-    text = _one_line(row["text"])
-    skeleton = len(assemble("", True, "", True))
-    path_and_text = max(room - skeleton, 0)
-    path_cut = len(escaped) > path_and_text - _ABBREVIATED_TEXT_RESERVE
-    path_shown = (_cut_escaped_path(row["file_path"], max(path_and_text - _ABBREVIATED_TEXT_RESERVE, 3))
-                  if path_cut else escaped)
-    text_room = max(room - len(assemble(path_shown, path_cut, "", True)), 0)
-    text_cut = bool(row["text_cut"]) or len(text) > text_room
-    return assemble(path_shown, path_cut, text[:text_room], text_cut)
 
 
 # ════════════════════════════════════════════════════════════════════════════

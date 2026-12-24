@@ -35,6 +35,7 @@ from sqlalchemy.exc import IntegrityError
 from src.config import is_portable_zone_name, settings
 from src.models.db import TaskSettings
 from src.services import task_rule
+from src.services.owner_scope import _owner_predicate_for
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +128,7 @@ def defaults() -> EffectiveTaskSettings:
 
 
 def _owner_predicate(uid: int | None):
-    return TaskSettings.user_id.is_(None) if uid is None else TaskSettings.user_id == uid
+    return _owner_predicate_for(TaskSettings, uid)
 
 
 def _loadable(name: str) -> bool:

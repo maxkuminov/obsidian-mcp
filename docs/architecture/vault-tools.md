@@ -2150,7 +2150,7 @@ misbehaves on short multilingual text.
 Every note path the task tools print — `list_tasks` full and brief rows,
 `task_agenda` rows, `add_task`'s similar-tasks list, refusal listings
 (`task_ambiguous`, `duplicate_task`) and the write responses — goes through
-one helper, `_escape_task_path` in `src/mcp_server/tools.py`. Whitespace
+one helper, `_escape_task_path` in `src/services/text_tokens.py`. Whitespace
 other than U+0020 is shown as an escape (`\n`, `\r`, `\t`, `\uXXXX`), a
 literal backslash is doubled, and a **backtick is escaped too** (as `\u0060`), so
 the rendering is injective and stays on one line. **The backtick rule is
