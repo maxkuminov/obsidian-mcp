@@ -4182,6 +4182,52 @@ def _read_incumbent(target, path: str, cap_bytes: int) -> tuple[bytes | None, bo
         return None, True
 
 
+def _read_note_for_write(
+    tool: str, target, path: str, expected_hash: str | None, *, enforceable: bool
+) -> tuple[bytes, str] | BodyOutcome:
+    """The note's bytes and text, or the refusal: the read step of every tool
+    that rewrites an existing note.
+
+    One read, bounded by the note cap, through the descriptor `target` already
+    holds: the bytes measured are the bytes hashed, and no pathname is resolved
+    again. `expected_hash` is compared right after it, before the decode and
+    everything the caller does next (mode dispatch, defect reports, the
+    `dry_run` diff, a no-op answer), so no answer is computed from bytes the
+    caller has not seen. That order is observable, so it is part of the contract.
+
+    `enforceable` is whether `WRITE_PRECONDITION_REQUIRED` applies: yes for
+    `edit_note` and `set_frontmatter`; no for the task tools and `move_task`,
+    whose path and task id satisfy it (`add_task` is exempt). A supplied hash
+    is compared either way.
+    """
+    cap_name, cap_bytes = _note_precondition_cap()
+    try:
+        data = read_bytes_at(target, max_bytes=cap_bytes, label=path)
+    except ValueError as e:
+        # Over the cap (`_leaf_state_error` already refused a non-regular
+        # leaf). A guarded call learns that the guard could not run, not that
+        # the file differs; an unguarded one gets the plain read error.
+        if err := _precondition_error(
+            tool, path, None, expected_hash, cap_name=cap_name, cap_bytes=cap_bytes,
+            over_cap=True, enforceable=enforceable,
+        ):
+            return err
+        return _body_refusal(f"Failed to read {path}: {e}", "size_limit")
+    except Exception as e:  # noqa: BLE001
+        # OSError included: an ELOOP means the leaf became a symlink after
+        # validation. A refusal, not a crash.
+        return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
+    if err := _precondition_error(
+        tool, path, data, expected_hash, cap_name=cap_name, cap_bytes=cap_bytes,
+        enforceable=enforceable,
+    ):
+        return err
+    try:
+        return data, data.decode("utf-8")
+    except Exception as e:  # noqa: BLE001
+        return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
+
+
 def _require_write() -> str | None:
     """Return an error message if the current credential lacks write permission.
 
@@ -5575,53 +5621,10 @@ async def edit_note_impl(
         ):
             return err
 
-        cap_name, cap_bytes = _note_precondition_cap()
-        try:
-            # The bounded incumbent read this tool has always performed: one
-            # `fstat` and one read through the descriptor already open above,
-            # bounded by this tool's own content cap, so the bytes measured are
-            # the bytes hashed and no second pathname is resolved.
-            existing_bytes = read_bytes_at(target, max_bytes=cap_bytes, label=path)
-        except ValueError as e:
-            # `read_bytes_at` raises `ValueError` only for an over-cap file
-            # here — a non-regular leaf was refused by `_leaf_state_error`
-            # above. A guarded call learns *why the guard could not run*
-            # (`precondition_unavailable`, naming the cap) rather than being
-            # told the file differs; an unguarded call with required mode off
-            # keeps today's message, which is the compatibility rule.
-            if err := _precondition_error(
-                "edit_note",
-                path,
-                None,
-                expected_hash,
-                cap_name=cap_name,
-                cap_bytes=cap_bytes,
-                over_cap=True,
-            ):
-                return err
-            return _body_refusal(f"Failed to read {path}: {e}", "size_limit")
-        except Exception as e:
-            # Includes OSError: an ELOOP from the `O_NOFOLLOW` read means the leaf
-            # became a symlink after validation. That is a refusal, not a crash.
-            return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
-
-        # Immediately after the read and before everything else this tool does:
-        # mode dispatch, the size cap, the `dry_run` diff and every no-op or
-        # defect branch. Ordering here is observable and therefore normative.
-        if err := _precondition_error(
-            "edit_note",
-            path,
-            existing_bytes,
-            expected_hash,
-            cap_name=cap_name,
-            cap_bytes=cap_bytes,
-        ):
-            return err
-
-        try:
-            existing = existing_bytes.decode("utf-8")
-        except Exception as e:
-            return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
+        got = _read_note_for_write("edit_note", target, path, expected_hash, enforceable=True)
+        if isinstance(got, str):
+            return got
+        existing_bytes, existing = got
 
         new_content: str | None = None
         success_message: str = f"Updated note: {path}"
@@ -7479,45 +7482,12 @@ async def set_frontmatter_impl(
         ):
             return err
 
-        cap_name, cap_bytes = _note_precondition_cap()
-        try:
-            raw_bytes = read_bytes_at(target, max_bytes=cap_bytes, label=path)
-        except ValueError as e:
-            # Over cap: the guard cannot run, which is its own answer and not a
-            # mismatch (see the twin branch in `edit_note_impl`). Unguarded and
-            # not required, today's message stands.
-            if err := _precondition_error(
-                "set_frontmatter",
-                path,
-                None,
-                expected_hash,
-                cap_name=cap_name,
-                cap_bytes=cap_bytes,
-                over_cap=True,
-            ):
-                return err
-            return _body_refusal(f"Failed to read {path}: {e}", "size_limit")
-        except Exception as e:
-            # OSError included — an ELOOP here means the leaf was swapped for a
-            # link after validation; report it rather than raising.
-            return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
-
-        # Immediately after the read: ahead of the defect diagnosis, the lossy
-        # refusal and the empty-`updates` no-op.
-        if err := _precondition_error(
-            "set_frontmatter",
-            path,
-            raw_bytes,
-            expected_hash,
-            cap_name=cap_name,
-            cap_bytes=cap_bytes,
-        ):
-            return err
-
-        try:
-            raw = raw_bytes.decode("utf-8")
-        except Exception as e:
-            return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
+        got = _read_note_for_write(
+            "set_frontmatter", target, path, expected_hash, enforceable=True
+        )
+        if isinstance(got, str):
+            return got
+        raw_bytes, raw = got
 
         fm, body, diagnosis = parse_frontmatter_diagnose(raw)
         # D6: diagnosis precedes the no-op check. A caller passing neither
@@ -9313,33 +9283,12 @@ async def _run_task_write(
         ):
             return err
         rel = target.rel
-        cap_name, cap_bytes = _note_precondition_cap()
         may_retry = expected_hash is None
         for attempt in range(1, TASK_WRITE_MAX_ATTEMPTS + 1):
-            try:
-                existing_bytes = read_bytes_at(target, max_bytes=cap_bytes, label=path)
-            except ValueError as e:
-                # D3: the (path, id) pair satisfies required mode for these
-                # tools (add_task is exempt), so the ladder runs unenforced;
-                # a supplied hash is still compared.
-                if err := _precondition_error(
-                    tool, path, None, expected_hash, cap_name=cap_name,
-                    cap_bytes=cap_bytes, over_cap=True, enforceable=False,
-                ):
-                    return err
-                return _body_refusal(f"Failed to read {path}: {e}", "size_limit")
-            except Exception as e:  # noqa: BLE001 - ELOOP and friends: a refusal
-                return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
-
-            if err := _precondition_error(
-                tool, path, existing_bytes, expected_hash,
-                cap_name=cap_name, cap_bytes=cap_bytes, enforceable=False,
-            ):
-                return err
-            try:
-                existing = existing_bytes.decode("utf-8")
-            except Exception as e:  # noqa: BLE001
-                return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
+            got = _read_note_for_write(tool, target, path, expected_hash, enforceable=False)
+            if isinstance(got, str):
+                return got
+            existing_bytes, existing = got
 
             # D2 steps 8–10: resolve the id from THESE bytes, plan, verify.
             # About a second for a 5,000-task note, so off the event loop.
@@ -9953,31 +9902,6 @@ def _move_incomplete(
     )
 
 
-def _move_read(tool: str, target, path: str, expected_hash: str | None, cap_name: str, cap_bytes: int):
-    """One note's read and precondition ladder, exactly as `_run_task_write`
-    runs them (D12: a bare id satisfies required mode for the source, and the
-    destination is exempt; a supplied hash is still compared)."""
-    try:
-        data = read_bytes_at(target, max_bytes=cap_bytes, label=path)
-    except ValueError as e:
-        if err := _precondition_error(
-            tool, path, None, expected_hash, cap_name=cap_name,
-            cap_bytes=cap_bytes, over_cap=True, enforceable=False,
-        ):
-            return err
-        return _body_refusal(f"Failed to read {path}: {e}", "size_limit")
-    except Exception as e:  # noqa: BLE001 - ELOOP and friends: a refusal
-        return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
-    if err := _precondition_error(
-        tool, path, data, expected_hash, cap_name=cap_name, cap_bytes=cap_bytes, enforceable=False,
-    ):
-        return err
-    try:
-        return data, data.decode("utf-8")
-    except Exception as e:  # noqa: BLE001
-        return _body_refusal(f"Failed to read {path}: {e}", "io_failure")
-
-
 def _move_planner_refusal(tool: str, src_rel: str, dst_rel: str, r) -> BodyOutcome:
     rel = dst_rel if r.note == "destination" else src_rel
     if r.matches:
@@ -10144,16 +10068,16 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
                         expected_hash, to_expected_hash):
     """D10 for two notes. Both targets are open and anchored."""
     src_rel, dst_rel = src.rel, dst.rel
-    cap_name, cap_bytes = _note_precondition_cap()
+    _, cap_bytes = _note_precondition_cap()
     p1 = p2 = 1
     plan = None
     for attempt in range(1, TASK_WRITE_MAX_ATTEMPTS + 1):
         p1 = attempt
-        got = _move_read(tool, src, path, expected_hash, cap_name, cap_bytes)
+        got = _read_note_for_write(tool, src, path, expected_hash, enforceable=False)
         if isinstance(got, str):
             return got
         src_bytes, src_text = got
-        got = _move_read(tool, dst, to_path, to_expected_hash, cap_name, cap_bytes)
+        got = _read_note_for_write(tool, dst, to_path, to_expected_hash, enforceable=False)
         if isinstance(got, str):
             return got
         dst_bytes, dst_text = got
