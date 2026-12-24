@@ -246,7 +246,8 @@ async def _caller_matches(session, row_client_id: str, submitted) -> bool:
 def _dcr_client_query(client_id):
     """A lookup by a caller-submitted, non-URL id: never reaches a CIMD row."""
     return select(OAuthClient).where(
-        OAuthClient.client_id == client_id,
+        # An id the database cannot store (a NUL) matches no client.
+        OAuthClient.client_id == (client_id if _storable_text(client_id) else None),
         OAuthClient.client_id_metadata_url.is_(None),
     )
 

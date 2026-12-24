@@ -613,14 +613,33 @@ def _install_access_filters() -> None:
             target.addFilter(AccessLogQueryFilter())
 
 
+#: The SDK's named loggers whose lines quote the caller: the dispatcher logs an
+#: unknown tool name at WARNING and the whole body of a response the server
+#: never asked for at ERROR; FastMCP logs an unknown prompt name, or the URI of a
+#: resource that failed to read.
+_SDK_CALLER_TEXT_LOGGERS = ("mcp.server.lowlevel.server", "mcp.server.fastmcp.server")
+
+#: The dispatcher's lines that hold only an SDK class name, kept as they are.
+_SDK_SAFE_LINES = frozenset({
+    "Processing request of type %s",
+    "Dispatching request of type %s",
+    "Dispatching notification of type %s",
+})
+
+
+#: The dispatcher's report of a Python warning; its first argument is the class.
+_SDK_WARNING_LINE = "Warning: %s: %s"
+
+
 class SdkPayloadFilter(logging.Filter):
-    """Withholds the text of the MCP SDK's root-logger calls.
+    """Withholds the text of MCP SDK log lines that quote the caller.
 
     `mcp/shared/session.py` logs through the ROOT logger: a malformed request
     gives `Failed to validate request: <pydantic text quoting the input>` at
     WARNING and the whole message at DEBUG, so a tool call's arguments (note
-    content) reach the log. Installed on the root logger itself, so it covers
-    every handler, the health page's error buffer included. It rewrites rather
+    content) reach the log. Two named loggers do the same. Installed on those
+    loggers themselves, so it covers every handler, the health page's error
+    buffer included. It rewrites rather
     than drops: the operator still sees the SDK's source line, the level and
     the exception's class. The class comes from `sys.exc_info()` where the
     SDK logs from an `except` block without passing `exc_info`.
@@ -630,10 +649,16 @@ class SdkPayloadFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         path = (record.pathname or "").replace("\\", "/")
-        if record.name == "root" and "/mcp/" in path:
+        if "/mcp/" in path and (
+            record.name == "root"
+            or (record.name in _SDK_CALLER_TEXT_LOGGERS and str(record.msg) not in _SDK_SAFE_LINES)
+        ):
             exc_type = (record.exc_info or sys.exc_info())[0]
+            kind = exc_type.__name__ if exc_type else ""
+            if record.msg == _SDK_WARNING_LINE and record.args:
+                kind = record.args[0]
             where = f"{path.rsplit('/', 1)[-1]}:{record.lineno}"
-            record.msg = f"{self.WITHHELD} ({where}{f', {exc_type.__name__}' if exc_type else ''})"
+            record.msg = f"{self.WITHHELD} ({where}{f', {kind}' if kind else ''})"
             record.args = ()
             record.exc_info = record.exc_text = record.stack_info = None
         return True
@@ -663,8 +688,9 @@ def configure_logging(
         logging.getLogger("httpx2").setLevel(logging.WARNING)
         logging.getLogger("httpcore2").setLevel(logging.WARNING)
         root = logging.getLogger()
-        if not any(isinstance(f, SdkPayloadFilter) for f in root.filters):
-            root.addFilter(SdkPayloadFilter())
+        for target in (root, *map(logging.getLogger, _SDK_CALLER_TEXT_LOGGERS)):
+            if not any(isinstance(f, SdkPayloadFilter) for f in target.filters):
+                target.addFilter(SdkPayloadFilter())
         exempt = error_log.installed_handler()
         for handler in list(root.handlers):
             if handler is exempt:

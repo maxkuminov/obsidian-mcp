@@ -363,6 +363,15 @@ def test_a_non_utf8_registration_is_refused_before_the_database(
     assert not _leaks(json.dumps(error_log.recent_errors(), ensure_ascii=False, default=str))
 
 
+@pytest.mark.parametrize("client_id", ["abc\x00", "abc\ud800"])
+def test_an_unstorable_client_id_is_never_bound_to_the_lookup(client_id):
+    """`/authorize` answers `unknown_client` instead of a driver error (500)."""
+    query = oauth._dcr_client_query(client_id).compile()
+    assert query.params == {}
+    assert "oauth_clients.client_id IS NULL" in str(query)
+    assert "abc" in oauth._dcr_client_query("abc").compile().params.values()
+
+
 def test_a_cimd_document_with_a_lone_surrogate_is_refused():
     from src.oauth import cimd
 
