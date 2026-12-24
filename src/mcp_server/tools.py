@@ -1012,6 +1012,33 @@ async def _confirmed_publication(uid: int | None, publish):
         return _body_refusal(str(exc), _ANCHOR_LOST_AT_PUBLISH_MARKER), None
 
 
+async def _publish_or_refuse(
+    uid: int | None, publish, path: str, *, reraise: tuple[type[Exception], ...]
+) -> BodyOutcome | None:
+    """`_confirmed_publication`, with a failed write turned into a refusal.
+
+    None when the bytes were published, else the refusal to return. An in-call
+    conflict is always `concurrent_write`; a caller that retries looks for that
+    code. Any other failure whose type is in `reraise` goes to the caller,
+    which has its own answer for it: every caller states the tuple, empty
+    included. `VaultConfirmationUnavailable` and `UnconfirmedPublication` are
+    never caught here.
+    """
+    try:
+        err, _ = await _confirmed_publication(uid, publish)
+        return err
+    except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
+        if _is_in_call_conflict(e):
+            return _concurrent_write_refusal(str(e), path)
+        if isinstance(e, reraise):
+            raise
+        return _body_refusal(str(e), "validation_failed")
+    except OSError as e:
+        if isinstance(e, reraise):
+            raise
+        return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
+
+
 # ── Change-feed events for confirmed publications (#351, design D3) ─────────
 
 
@@ -4737,24 +4764,18 @@ async def create_note_impl(
         # one uninterrupted step — no `await` of this tool's can sit between
         # them. A symlinked leaf is still named as one: the no-clobber `link`
         # refuses it and `_leaf_state_error` says so.
+        # #447: under VAULT_ALLOW_NAMED_STAGING_FALLBACK the staged copy has a
+        # name, and bytes altered at it before publication are the in-call
+        # conflict — the only way a no-clobber write meets one. Any other
+        # `RuntimeError` fails the call.
         try:
-            err, _ = await _confirmed_publication(
+            err = await _publish_or_refuse(
                 uid,
                 lambda c: write_file_at(
                     target, content, overwrite=False, confirmation=c
                 ),
-            )
-            if err:
-                return err
-            await _record_note_events(
-                uid, [_content_event("created", target.rel, content.encode("utf-8"))]
-            )
-            # D9: the bytes this call published, which `_atomic_write_at`
-            # encoded exactly this way.
-            return _with_conflict_notice(
-                f"Created note: {path}"
-                + _published_hash_clause(content.encode("utf-8")),
-                target.rel,
+                path,
+                reraise=(FileExistsError, RuntimeError),
             )
         except FileExistsError:
             # No-clobber `link` refuses a plain file, a directory *and* a
@@ -4763,17 +4784,17 @@ async def create_note_impl(
             return _leaf_state_error(target, path) or (
                 _body_refusal(f"Note already exists: {path}. Use edit_note to modify it.", "already_exists")
             )
-        except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
-            # #447: under VAULT_ALLOW_NAMED_STAGING_FALLBACK the staged copy
-            # has a name, and bytes altered at it before publication are the
-            # in-call conflict — the only way a no-clobber write meets one.
-            if _is_in_call_conflict(e):
-                return _concurrent_write_refusal(str(e), path)
-            if isinstance(e, RuntimeError):
-                raise
-            return _body_refusal(str(e), "validation_failed")
-        except OSError as e:
-            return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
+        if err:
+            return err
+        await _record_note_events(
+            uid, [_content_event("created", target.rel, content.encode("utf-8"))]
+        )
+        # D9: the bytes this call published, which `_atomic_write_at` encoded
+        # exactly this way.
+        return _with_conflict_notice(
+            f"Created note: {path}" + _published_hash_clause(content.encode("utf-8")),
+            target.rel,
+        )
 
 
 # Row-level excerpt bound for the graph tools. `link_text` is note text the
@@ -5743,26 +5764,15 @@ async def edit_note_impl(
         # publishes nothing and so needs no confirmation, but every mode that
         # does publish takes its own — the dry run must never become the reason
         # a later write skipped one.
-        try:
-            err, _ = await _confirmed_publication(
-                uid,
-                lambda c: write_file_at(
-                    target, new_content, expected=existing_bytes, confirmation=c
-                ),
-            )
-            if err:
-                return err
-        except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
-            if _is_in_call_conflict(e):
-                # The *other* window, typed. Prose byte-unchanged, sentinel
-                # appended, so an agent tells this from `stale_precondition`
-                # by code: that one means "the file moved before you called,
-                # and here is the new hash", this one means "the file moved
-                # during my call, so no hash from before it can be valid".
-                return _concurrent_write_refusal(str(e), path)
-            return _body_refusal(str(e), "validation_failed")
-        except OSError as e:
-            return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
+        if err := await _publish_or_refuse(
+            uid,
+            lambda c: write_file_at(
+                target, new_content, expected=existing_bytes, confirmation=c
+            ),
+            path,
+            reraise=(),
+        ):
+            return err
         if new_content.encode("utf-8") != existing_bytes:
             # A rewrite to identical bytes changes nothing the feed reports.
             await _record_note_events(
@@ -7564,21 +7574,13 @@ async def set_frontmatter_impl(
         if err := _note_size_error(new_raw):
             return err
 
-        try:
-            err, _ = await _confirmed_publication(  # #88
-                uid,
-                lambda c: write_file_at(
-                    target, new_raw, expected=raw_bytes, confirmation=c
-                ),
-            )
-            if err:
-                return err
-        except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
-            if _is_in_call_conflict(e):
-                return _concurrent_write_refusal(str(e), path)
-            return _body_refusal(str(e), "validation_failed")
-        except OSError as e:
-            return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
+        if err := await _publish_or_refuse(  # #88
+            uid,
+            lambda c: write_file_at(target, new_raw, expected=raw_bytes, confirmation=c),
+            path,
+            reraise=(),
+        ):
+            return err
 
         await _record_note_events(
             uid, [_content_event("modified", target.rel, new_raw.encode("utf-8"))]
@@ -7842,24 +7844,20 @@ async def write_file_impl(
         # wrong guess mislabels `created`/`modified`, both content events.
         had_incumbent = overwrite and target.lstat() is not None
         try:
-            err, _ = await _confirmed_publication(  # #88
+            err = await _publish_or_refuse(  # #88
                 uid,
                 lambda c: write_bytes_at(
                     target, data, overwrite=overwrite, expected=incumbent, confirmation=c
                 ),
+                path,
+                reraise=(FileExistsError,),
             )
-            if err:
-                return err
         except FileExistsError:
             return _leaf_state_error(target, path) or (
                 _body_refusal(f"File already exists: {path}. Pass overwrite=True to replace it.", "already_exists")
             )
-        except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
-            if _is_in_call_conflict(e):
-                return _concurrent_write_refusal(str(e), path)
-            return _body_refusal(str(e), "validation_failed")
-        except OSError as e:
-            return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
+        if err:
+            return err
         if change_feed.is_note_path(target.rel):
             await _record_note_events(uid, [_content_event(
                 "modified" if had_incumbent else "created", target.rel, data
@@ -9316,29 +9314,24 @@ async def _run_task_write(
                 # line of it can start a row); only its header names the path.
                 lines.append(_task_diff(_escape_task_path(rel), existing, new_text))
                 return "\n".join(lines)
-            try:
-                err, _ = await _confirmed_publication(
-                    uid,
-                    lambda c: write_file_at(
-                        target, new_text, expected=existing_bytes, confirmation=c
-                    ),
-                )
-                if err:
-                    return err
-            except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
-                if _is_in_call_conflict(e):
-                    if may_retry and attempt < TASK_WRITE_MAX_ATTEMPTS:
-                        continue
-                    if may_retry:
-                        timing.record("task_write_attempts", attempt)
-                        return _concurrent_write_refusal(
-                            f"{e} — {attempt} attempts, each re-reading the note and "
-                            "re-resolving the task, met a concurrent change. Nothing "
-                            "was written; call again.", path)
-                    return _concurrent_write_refusal(str(e), path)
-                return _body_refusal(str(e), "validation_failed")
-            except OSError as e:
-                return _body_refusal(f"Failed to write {path}: {e}", "io_failure")
+            err = await _publish_or_refuse(
+                uid,
+                lambda c: write_file_at(
+                    target, new_text, expected=existing_bytes, confirmation=c
+                ),
+                path,
+                reraise=(),
+            )
+            if err and may_retry and err.marker == refusals.CONCURRENT_WRITE:
+                if attempt < TASK_WRITE_MAX_ATTEMPTS:
+                    continue
+                timing.record("task_write_attempts", attempt)
+                return err.with_prose(
+                    f"{err.prose} — {attempt} attempts, each re-reading the note and "
+                    "re-resolving the task, met a concurrent change. Nothing was "
+                    "written; call again.")
+            if err:
+                return err
             if attempt > 1:
                 timing.record("task_write_attempts", attempt)
             # D10: publish → refresh → change-feed event.
@@ -10096,26 +10089,14 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
             break  # resume: the destination already holds the block (D9)
         new_d = plan.insert.new_text
         try:
-            err, _ = await _confirmed_publication(
+            err = await _publish_or_refuse(
                 uid, lambda c, t=dst, b=new_d, o=dst_bytes: write_file_at(t, b, expected=o, confirmation=c),
+                to_path, reraise=(OSError,),
             )
-            if err:
-                return err
         except vault_fs.PermissionsNotApplied as e:
             # Row 6a: raised before anything was published.
             return _body_refusal(
                 f"Failed to write {to_path}: {e}. Neither note was changed.", "io_failure")
-        except (ValueError, RuntimeError, vault_fs.VaultFSError) as e:
-            if _is_in_call_conflict(e):
-                if to_expected_hash is None and attempt < TASK_WRITE_MAX_ATTEMPTS:
-                    continue
-                if to_expected_hash is None:
-                    timing.record("task_write_attempts", f"{attempt}/0")
-                    return _concurrent_write_refusal(
-                        f"{e} — {attempt} attempts, each re-reading both notes, met a concurrent "
-                        "change to the destination. Nothing was written; call again.", to_path)
-                return _concurrent_write_refusal(str(e), to_path)
-            return _body_refusal(str(e), "validation_failed")
         except OSError as e:
             # Row 6: the rename may or may not have happened.
             timing.record("move_outcome", "uncertain")
@@ -10129,6 +10110,15 @@ async def _move_between(*, tool, uid, src, dst, path, to_path, task_id, args, ef
                 refusals.Refusal(code="publication_uncertain", path=_precondition_path(dst_rel)),
                 disposition="partial",
             )
+        if err and to_expected_hash is None and err.marker == refusals.CONCURRENT_WRITE:
+            if attempt < TASK_WRITE_MAX_ATTEMPTS:
+                continue
+            timing.record("task_write_attempts", f"{attempt}/0")
+            return err.with_prose(
+                f"{err.prose} — {attempt} attempts, each re-reading both notes, met a concurrent "
+                "change to the destination. Nothing was written; call again.")
+        if err:
+            return err
         break
     else:  # pragma: no cover - every attempt returns, continues or breaks
         raise AssertionError("unreachable")
