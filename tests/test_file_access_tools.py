@@ -26,6 +26,7 @@ from mcp.server.fastmcp import Image  # noqa: E402
 
 import src.mcp_server.tools as tools  # noqa: E402
 from src.mcp_server.auth import current_permission  # noqa: E402
+from src.services.indexer import discover_markdown_files  # noqa: E402
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
@@ -290,6 +291,44 @@ async def test_guide_points_at_list_tasks_in_its_tasks_section(vault):
     assert "not evaluate" in tasks
     for word in ("MUST", "IMPORTANT", "always use", "never read"):
         assert word not in tasks
+
+
+async def test_guide_bases_section_matches_the_file_tools(vault, readwrite):
+    """The calls the primer's Bases section names work on a `.base` file (#349)."""
+    guide = await tools.get_vault_guide_impl()
+    bases = guide.split("## Bases", 1)[1].split("\n## ", 1)[0]
+    for call in (
+        'list_files(pattern="*.base", recursive=True)',
+        "read_file(path, hash_only=True)",
+        'read_file(path, encoding="text")',
+        'write_file(path, content, encoding="text", overwrite=True, expected_hash=content_hash)',
+    ):
+        assert f"`{call}`" in bases
+
+    path = "Views/Books.base"
+    text = "views:\n  - type: table\n    name: All\n"
+    (vault / "Views").mkdir()
+    (vault / path).write_text(text, encoding="utf-8")
+    (vault / "Views" / "Note.md").write_text("note", encoding="utf-8")
+    assert path in await tools.list_files_impl(pattern="*.base", recursive=True)
+    assert list(discover_markdown_files(vault)) == ["Views/Note.md"]
+
+    header = await tools.read_file_impl(path, hash_only=True)
+    content_hash = header.split("content_hash: ", 1)[1].strip()
+    assert await tools.read_file_impl(path, encoding="text") == text
+    assert _b64_body(await tools.read_file_impl(path)) == text.encode()
+
+    async def replace(content):
+        return await tools.write_file_impl(
+            path, content, encoding="text", overwrite=True, expected_hash=content_hash
+        )
+
+    changed = text.replace("All", "Read")
+    assert "Wrote" in await replace(changed)
+    assert (vault / path).read_text(encoding="utf-8") == changed
+    # The hash is stale now: the second write is refused and changes nothing.
+    assert "stale_precondition" in await replace(text)
+    assert (vault / path).read_text(encoding="utf-8") == changed
 
 
 async def test_guide_explains_the_transfer_flow(vault):

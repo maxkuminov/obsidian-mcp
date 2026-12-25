@@ -221,10 +221,32 @@ Treat these as **literal text** when reading or editing notes. Do not
 try to evaluate them, rewrite their syntax, or remove them unless the
 user explicitly asks for that.
 
+## Bases (`.base` files)
+
+Bases is an Obsidian core plugin for database-like views (tables, cards,
+lists and others) of notes and other vault files. A `.base` file is YAML
+holding only the view definition: `filters`, `formulas`, `properties`,
+`summaries`, `views`. The data stays in the files it shows. Notes embed one
+with `![[File.base]]` or `![[File.base#View]]`, or define one inline in a
+` ```base ` code block.
+
+This server does not evaluate bases, so it cannot return a view's rows, and
+`.base` files are not indexed, so search does not find them. Find them with
+`list_files(pattern="*.base", recursive=True)`. To change one, in this order:
+
+1. `read_file(path, hash_only=True)` and keep its `content_hash`.
+2. `read_file(path, encoding="text")` (`auto` returns base64). Finish a
+   truncated read first; the write replaces the whole file.
+3. `write_file(path, content, encoding="text", overwrite=True, expected_hash=content_hash)`.
+   `stale_precondition` means the file changed: start again.
+
+To change a note property a view shows, edit that note's frontmatter; file
+properties (`file.*`) and formula values are not stored there.
+
 ## Raw file access (non-markdown)
 
 The vault holds plenty of non-markdown files — PDFs, scans and images,
-skill HTML/JS, data files. Three tools work on arbitrary files alongside
+skill HTML/JS, data files. Four tools work on arbitrary files alongside
 the markdown-only note tools:
 
 - `list_files(folder, pattern, recursive, limit)` — `ls`-style browse of
