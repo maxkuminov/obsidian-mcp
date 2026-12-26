@@ -371,7 +371,11 @@ def authenticate(form, *, metadata_url, snapshot, pinned_alg, endpoint, now) -> 
 
     # 2. Structure and size.
     try:
-        header, _ = _split(assertion)
+        header, payload_segment = _split(assertion)
+        # As strict as `parse_unverified`, which decides on the key refetch: a payload it
+        # can't read (a repeated member) must not be accepted here with the
+        # old keys.
+        _json_object(_b64url_decode(payload_segment))
     except ValueError:
         raise AssertionRefusal("assertion_malformed") from None
 
