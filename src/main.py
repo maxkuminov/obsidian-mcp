@@ -1103,6 +1103,69 @@ class MCPSlashRewriteMiddleware:
         await self.app(scope, receive, send)
 
 
+class BodyLimitMiddleware:
+    """Refuse a body larger than a form or a small JSON document needs, with a 413.
+
+    The panel, the sign-in, consent and OAuth routes read their body whole
+    before they check anything, so without a bound an anonymous caller chose
+    how much memory each request held. `/mcp` has its own body budget and
+    `/transfer/` streams under its own limits, so both pass through.
+
+    The body is read here, up to the limit, and handed on whole: refusing
+    midway through the app would surface as an error of whichever route was
+    reading it.
+    """
+
+    LIMIT = 1024 * 1024
+    OAUTH_LIMIT = 64 * 1024
+    _OAUTH_PATHS = frozenset({"/register", "/token", "/revoke"})
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if (
+            scope["type"] != "http"
+            or scope["method"] in ("GET", "HEAD", "OPTIONS")
+            or scope["path"].startswith(("/mcp/", "/transfer/"))
+        ):
+            await self.app(scope, receive, send)
+            return
+        limit = self.OAUTH_LIMIT if scope["path"].rstrip("/") in self._OAUTH_PATHS else self.LIMIT
+        declared = dict(scope.get("headers", [])).get(b"content-length", b"")
+        if declared.isdigit() and int(declared[:20]) > limit:
+            await self._refuse(scope, receive, send)
+            return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                return  # the client left before the body ended
+            body += message.get("body", b"")
+            if len(body) > limit:
+                await self._refuse(scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+        replayed = False
+
+        async def replay():
+            nonlocal replayed
+            if replayed:
+                return await receive()
+            replayed = True
+            return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+        await self.app(scope, replay, send)
+
+    @staticmethod
+    async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
+        response = JSONResponse(
+            {"detail": "Request body too large"}, status_code=413, headers={"Connection": "close"}
+        )
+        await response(scope, receive, send)
+
+
 class RootMCPProxyMiddleware:
     """Intercept POST/GET/DELETE to / with Bearer token and route to MCP.
 
@@ -1127,6 +1190,8 @@ class RootMCPProxyMiddleware:
         await self.app(scope, receive, send)
 
 
+# Inside the root proxy, so a call to `/` with a Bearer is seen as `/mcp/`.
+app.add_middleware(BodyLimitMiddleware)
 app.add_middleware(RootMCPProxyMiddleware)
 app.add_middleware(MCPSlashRewriteMiddleware)
 
