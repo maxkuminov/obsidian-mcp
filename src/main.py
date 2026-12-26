@@ -1117,8 +1117,8 @@ class RootMCPProxyMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] == "http" and scope["path"] in ("/", ""):
             headers = dict(scope.get("headers", []))
-            auth = headers.get(b"authorization", b"").decode()
-            if auth.startswith("Bearer "):
+            # Bytes, as sent (they need not be UTF-8), and the scheme in any case.
+            if headers.get(b"authorization", b"")[:7].lower() == b"bearer ":
                 # Rewrite into the normal mounted MCP route. Calling the MCP
                 # handler directly here would bypass every middleware already
                 # wrapped by ``self.app`` (TrustedHost, CORS, proxy headers,

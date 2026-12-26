@@ -31,7 +31,8 @@ def validate_csrf_token(request: Request, token: str | None) -> bool:
     nonce = session.get("csrf_nonce")
     if nonce is None:
         return False
-    if not token:
+    # Not a str when the field came as a file part.
+    if not token or not isinstance(token, str):
         return False
     try:
         payload = _serializer().loads(token, max_age=_MAX_AGE)
