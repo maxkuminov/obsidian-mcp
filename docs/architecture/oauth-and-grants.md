@@ -250,6 +250,16 @@ vanished from the page, so the operator saw a blank space that read as success.
   Revoke and a scope select for a credential the middleware 401s is the same
   over-reporting of liveness, and that select could only ever write a scope the
   client is not registered for.
+- **`/token`, `/revoke` and the consent `resource` read their form through
+  `_text_form`**, which drops every file part and every value with a lone
+  surrogate. A handler then sees a missing field; don't call `request.form()`
+  in this module directly.
+- **The token id in a panel scope change only names the grant.** The client's
+  hourly refresh revokes the row the page was drawn from, so whether there is
+  anything to change is read from the live family, under its lock.
+- **Never-approved clients are listed up to `UNUSED_CLIENTS_SHOWN` (20)**,
+  newest first, with a line that says so. `/register` answers anyone, and the
+  page runs statements for each client it lists.
 - **Live rows are queried unbounded; only history is capped.** One `LIMIT` over
   all of a client's tokens applied *before* grants were identified let a chatty
   grant's rotations push another grant's live refresh token off the page —

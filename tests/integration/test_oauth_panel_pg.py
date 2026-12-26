@@ -170,3 +170,15 @@ async def test_oauth_page_statements_do_not_grow_with_registrations(db):
     assert (
         out[4300][1] <= out[100][1] + 100 and b"never approved are not listed" in r.body
     )
+
+
+@pytest.mark.parametrize("name", ["max\x00", "ma\ud800x"])
+async def test_a_login_name_postgres_cannot_hold_is_a_401(db, name):
+    from src.auth.routes import login_submit
+    from src.limiter import limiter
+
+    limiter.reset()
+    req = request("/admin/auth/login")
+    req.scope["session"] = {}
+    async with db() as s:
+        assert (await login_submit(req, name, "pw", "/admin/", s)).status_code == 401

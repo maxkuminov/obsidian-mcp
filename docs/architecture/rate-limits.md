@@ -130,7 +130,10 @@ nothing to slow it and nothing to tell it to stop.
 
 The body-memory budget covers `/mcp` only. Every other route reads its body whole before it checks
 anything, so `BodyLimitMiddleware` (`src/main.py`) answers 413 past 1 MiB, or 64 KiB on `/register`,
-`/token` and `/revoke`, declared or counted. `/transfer/` has its own limits.
+`/token` and `/revoke`, declared or counted. `/transfer/` has its own limits. The count runs inside
+`receive()`, when the route first reads, so a 404 or slowapi's 429 on `/token` waits for no body (the
+`/token` refusal may not read one, `security-event-logging`). Past the limit the middleware sends the 413
+itself and the route sees a client disconnect; a route must therefore never act on a body it failed to read.
 
 The twelve write-class tools (L3) are `create_note`, `edit_note`, `move_note`,
 `delete_note`, `set_frontmatter`, `write_file`, `delete_file`,

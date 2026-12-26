@@ -14,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
@@ -1111,9 +1112,11 @@ class BodyLimitMiddleware:
     how much memory each request held. `/mcp` has its own body budget and
     `/transfer/` streams under its own limits, so both pass through.
 
-    The body is read here, up to the limit, and handed on whole: refusing
-    midway through the app would surface as an error of whichever route was
-    reading it.
+    A declared length over the limit is refused at once. Otherwise the body is
+    read, up to the limit, when the app first asks for it, and handed on whole:
+    a 404 or a rate-limit 429 waits for no body. Past the limit the 413 is sent
+    from here and the app is told the client left, the one ending every route
+    already has to survive; whatever it still answers is dropped.
     """
 
     LIMIT = 1024 * 1024
@@ -1137,26 +1140,42 @@ class BodyLimitMiddleware:
             await self._refuse(scope, receive, send)
             return
         body = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] != "http.request":
-                return  # the client left before the body ended
-            body += message.get("body", b"")
-            if len(body) > limit:
-                await self._refuse(scope, receive, send)
-                return
-            if not message.get("more_body", False):
-                break
-        replayed = False
+        started = delivered = ended = refused = False
 
-        async def replay():
-            nonlocal replayed
-            if replayed:
+        async def bounded_receive():
+            nonlocal delivered, ended, refused
+            if ended:
+                return {"type": "http.disconnect"}
+            if delivered:
                 return await receive()
-            replayed = True
-            return {"type": "http.request", "body": bytes(body), "more_body": False}
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    ended = True  # the client left before the body ended
+                    return message
+                body.extend(message.get("body", b""))
+                if len(body) > limit:
+                    ended = True
+                    if not started:
+                        refused = True
+                        await self._refuse(scope, receive, send)
+                    return {"type": "http.disconnect"}
+                if not message.get("more_body", False):
+                    delivered = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
 
-        await self.app(scope, replay, send)
+        async def guarded_send(message):
+            nonlocal started
+            if refused:
+                return
+            started = True
+            await send(message)
+
+        try:
+            await self.app(scope, bounded_receive, guarded_send)
+        except ClientDisconnect:
+            if not ended:
+                raise
 
     @staticmethod
     async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
