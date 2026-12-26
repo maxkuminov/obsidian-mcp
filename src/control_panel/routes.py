@@ -49,6 +49,7 @@ from src.oauth.grants import (
     grant_expired,
     live_family_scopes,
     lock_account_guard,
+    lock_grant,
     revoke_grant_family,
     set_grant_family_scope,
 )
@@ -2083,8 +2084,9 @@ async def update_oauth_token_scope(
     if scope not in ("read", "readwrite"):
         return RedirectResponse("/admin/oauth", status_code=303)
     token = await _assert_oauth_token_owner(session, token_id, user, request=request)
-    if token.revoked:
-        return RedirectResponse("/admin/oauth", status_code=303)
+    # The token names the grant. It may well be revoked itself, as the client's
+    # hourly refresh revokes the one the page was drawn from, so whether there
+    # is anything left to change is read from the family, below.
 
     client = (
         await session.execute(
@@ -2111,7 +2113,14 @@ async def update_oauth_token_scope(
     # them may carry the marker while the other does not. The write below is
     # uniform either way, which is the point — a mixed family is exactly the
     # case where deciding from one row leaves the others disagreeing.
+    # Under the family's lock, so a refresh can't mint a pair in between.
+    await lock_grant(session, token.grant_id)
     live_scopes = await live_family_scopes(session, token.grant_id)
+    if not live_scopes:
+        _flash_oauth_error(
+            request, f"This access of '{client.client_name}' is already revoked, so its scope was not changed."
+        )
+        return RedirectResponse("/admin/oauth", status_code=303)
     has_offline = any("offline_access" in s.split() for s in live_scopes)
     desired = f"{scope} offline_access" if has_offline else scope
     granted = clamp_scope(desired, client.scope)
