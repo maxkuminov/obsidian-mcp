@@ -20,6 +20,6 @@
 ## 4. Gates
 
 - [x] 4.1 The OAuth, auth, csrf, transfer, body-budget and security-event test files, with PostgreSQL.
-- [ ] 4.2 The full `pytest tests` and `make test-integration` on the final commit.
-- [x] 4.3 Independent reviews by non-authors: a fresh Opus agent, two rounds, and Codex. Both approved in substance; 1.4 to 1.6 close their last points.
+- [ ] 4.2 The full suite with PostgreSQL on the final commit: the required CI checks of the pull request.
+- [x] 4.3 Independent reviews by non-authors: a fresh Opus agent and Codex, two rounds each, the last on the code with 1.4 to 1.6. Both approve.
 - [x] 4.4 `openspec archive anonymous-request-bounds -y`.
