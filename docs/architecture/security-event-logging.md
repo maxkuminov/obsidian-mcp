@@ -187,8 +187,8 @@ that did not. So the name carries the role:
     through the failed-request budgets and the suppressor, and needs both log
     access and request access; it never yields the key. Accepted.
   * **`username_submitted` is unchanged**: verbatim, truncated to 64
-    characters, with U+FFFD for a NUL or lone surrogate, which the database
-    refuses too. That is the one remaining written-down accepted limitation —
+    characters, with U+FFFD for a NUL, which the database refuses.
+    That is the one remaining written-down accepted limitation —
     a password or token pasted into the username box is logged up to 64
     characters — and it stays because an operator watching a
     credential-stuffing burst has to see which usernames were *tried*.

@@ -251,9 +251,8 @@ vanished from the page, so the operator saw a blank space that read as success.
   over-reporting of liveness, and that select could only ever write a scope the
   client is not registered for.
 - **`/token`, `/revoke` and the consent `resource` read their form through
-  `_text_form`**, which drops every file part and every value with a lone
-  surrogate. A handler then sees a missing field; don't call `request.form()`
-  in this module directly.
+  `_text_form`**, which drops every file part. A handler then sees a missing
+  field; don't call `request.form()` in this module directly.
 - **The token id in a panel scope change only names the grant.** The client's
   hourly refresh revokes the row the page was drawn from, so whether there is
   anything to change is read from the family, under its lock, with the page's

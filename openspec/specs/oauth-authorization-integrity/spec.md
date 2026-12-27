@@ -799,7 +799,7 @@ Migration 029 SHALL set the issuance time of every `oauth_tokens` row that exist
 - **THEN** its issuance time SHALL be the migration's timestamp, not its original creation time
 
 ### Requirement: An OAuth form field that is not text SHALL count as missing
-`/token` and `/revoke` SHALL treat any form field that arrives as a file part, or whose decoded value contains a lone surrogate, as a field that was not sent. `POST /authorize` SHALL do the same for `resource` and SHALL answer 422 when one of its declared fields arrives as a file part. No such field SHALL cause a 5xx response or an unhandled exception.
+`/token` and `/revoke` SHALL treat any form field that arrives as a file part as a field that was not sent. `POST /authorize` SHALL do the same for `resource` and SHALL answer 422 when one of its declared fields arrives as a file part. No such field SHALL cause a 5xx response or an unhandled exception.
 
 #### Scenario: A credential sent as a file
 - **WHEN** `code`, `code_verifier` or `refresh_token` reaches `/token` as a file part

@@ -1,5 +1,4 @@
 import asyncio
-import codecs
 import logging
 import os
 import sys
@@ -15,8 +14,6 @@ from fastapi.exceptions import RequestValidationError
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
-from starlette.datastructures import Headers
-from starlette.formparsers import parse_options_header
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -1120,10 +1117,6 @@ class BodyLimitMiddleware:
     a 404 or a rate-limit 429 waits for no body. Past the limit the 413 is sent
     from here and the app is told the client left, the one ending every route
     already has to survive; whatever it still answers is dropped.
-
-    A multipart body in a charset other than UTF-8 is refused here too, with a
-    400. Starlette decodes the fields with whatever codec the caller names, and
-    some raise while others yield lone surrogates that raise further on.
     """
 
     LIMIT = 1024 * 1024
@@ -1145,9 +1138,6 @@ class BodyLimitMiddleware:
         declared = dict(scope.get("headers", [])).get(b"content-length", b"")
         if declared.isdigit() and int(declared[:20]) > limit:
             await self._refuse(scope, receive, send)
-            return
-        if self._foreign_charset(scope):
-            await self._refuse(scope, receive, send, 400, "Multipart forms must be UTF-8")
             return
         body = bytearray()
         started = delivered = ended = refused = False
@@ -1188,26 +1178,9 @@ class BodyLimitMiddleware:
                 raise
 
     @staticmethod
-    def _foreign_charset(scope: Scope) -> bool:
-        """Whether Starlette would decode this multipart form as anything but UTF-8.
-
-        The same header lookup, parser and codec lookup as `Request.form()`, so
-        an odd header cannot mean one thing here and another there.
-        """
-        content_type, params = parse_options_header(Headers(scope=scope).get("Content-Type"))
-        if content_type != b"multipart/form-data" or b"charset" not in params:
-            return False
-        try:
-            return codecs.lookup(params[b"charset"].decode("latin-1")).name != "utf-8"
-        except (LookupError, ValueError):
-            return True
-
-    @staticmethod
-    async def _refuse(
-        scope: Scope, receive: Receive, send: Send, status: int = 413, detail: str = "Request body too large"
-    ) -> None:
+    async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
         response = JSONResponse(
-            {"detail": detail}, status_code=status, headers={"Connection": "close"}
+            {"detail": "Request body too large"}, status_code=413, headers={"Connection": "close"}
         )
         await response(scope, receive, send)
 

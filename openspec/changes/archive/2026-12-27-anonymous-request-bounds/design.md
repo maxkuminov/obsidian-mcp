@@ -6,9 +6,9 @@
 
 **D3. A field that is not text is dropped where the form is read.** Handlers then see it as missing and need no check of their own. A NUL stays: such a value hashes, and the client lookup already refuses it.
 
-**D4. The login lookup still runs, with no name.** `username` is NOT NULL, so it matches nothing, and the path costs one round trip like any unknown user's. The page and the record show U+FFFD in place of each character the database cannot hold.
+**D4. The login lookup still runs, with no name.** `username` is NOT NULL, so it matches nothing, and the path costs one round trip like any unknown user's. The page and the record show U+FFFD in place of each NUL.
 
-**D5. The multipart charset is refused once, beside the body limit.** Every anonymous form route had its own way to raise on a decoded surrogate, and two codecs raise inside the parser. The check calls the parser and the codec lookup Starlette uses, on the same header, rather than matching text. The surrogate filters of D3 and D4 stay as a second line.
+**D5. No check of a multipart `charset`.** The form parser of the pinned Starlette ignores the parameter and decodes as UTF-8, or as Latin-1 when that fails, so no form value can hold a lone surrogate.
 
 ## Accepted limitations
 

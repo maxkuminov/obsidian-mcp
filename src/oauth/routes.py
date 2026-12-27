@@ -831,23 +831,14 @@ def _query_resources(request) -> list:
 async def _text_form(request):
     """The submitted form without the fields that are not text.
 
-    A multipart caller can send any field as a file part, or in a charset that
-    decodes to lone surrogates. Neither can be a credential or an identifier,
-    and hashing one raises, so each counts as a field that was not sent.
+    A multipart caller can send any field as a file part. That can't be a
+    credential or an identifier, and hashing one raises, so it counts as a
+    field that was not sent.
     """
     form = await request.form()
     if not isinstance(form, FormData):  # handlers are called with stand-ins
         return form
-    return FormData(
-        [
-            (key, value)
-            for key, value in form.multi_items()
-            if isinstance(value, str) and not _LONE_SURROGATE.search(value)
-        ]
-    )
-
-
-_LONE_SURROGATE = re.compile("[\\ud800-\\udfff]")
+    return FormData([(key, value) for key, value in form.multi_items() if isinstance(value, str)])
 
 
 async def _form_resources(request) -> list:

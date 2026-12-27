@@ -104,7 +104,6 @@ def test_an_oauth_field_that_is_not_text_counts_as_missing(raw, path, fields, fi
     assert (as_file.status_code, as_file.json()) == (status, answer)
 
 
-
 def test_every_field_of_the_oauth_form_is_filtered():
     """The one reader drops them all, so no handler has to know."""
     import asyncio
@@ -118,8 +117,7 @@ def test_every_field_of_the_oauth_form_is_filtered():
     class Submitted:
         async def form(self):
             files = [(name, UploadFile(None, filename="f")) for name in names]
-            surrogate = ("client_id", "a\ud800")
-            return FormData([*files, surrogate, ("resource", "https://a.example"), ("scope", "nul\x00kept")])
+            return FormData([*files, ("resource", "https://a.example"), ("scope", "nul\x00kept")])
 
     form = asyncio.run(oauth._text_form(Submitted()))
     assert form.multi_items() == [("resource", "https://a.example"), ("scope", "nul\x00kept")]
@@ -139,7 +137,7 @@ def test_a_consent_resource_sent_as_a_file_is_ignored(raw):
     assert (got.status_code, got.json()["error"]) == (400, "invalid_state")
 
 
-@pytest.mark.parametrize("name", ["max\x00", "\x00", "ma\ud800x"])
+@pytest.mark.parametrize("name", ["max\x00", "\x00"])
 def test_a_login_name_the_database_cannot_hold_is_an_unknown_user(monkeypatch, name):
     import asyncio
     import json
@@ -177,11 +175,11 @@ def test_a_login_name_the_database_cannot_hold_is_an_unknown_user(monkeypatch, n
     finally:
         security_events.logger.removeHandler(capture)
 
-    shown = name.replace("\x00", "\ufffd").replace("\ud800", "\ufffd")
+    shown = name.replace("\x00", "\ufffd")
     assert refused.status_code == unknown.status_code == 401
     page, expected = (re.sub('nonce="[^"]*"', "", r.body.decode()) for r in (refused, unknown))
     assert page == expected.replace("nobody", shown)
-    assert not [v for v in asked if isinstance(v, str) and ("\x00" in v or "\ud800" in v)]
+    assert not [v for v in asked if isinstance(v, str) and "\x00" in v]
 
     first, second = [r for r in capture.records if r.getMessage() == "panel_login_failed"]
     assert first.reason == second.reason == "unknown_user"
@@ -189,91 +187,6 @@ def test_a_login_name_the_database_cannot_hold_is_an_unknown_user(monkeypatch, n
     assert first.username_submitted == shown
     assert json.loads(StructuredFormatter("json").format(first))["username_submitted"] == shown
     assert "\x00" not in StructuredFormatter("text").format(first)
-
-
-def _multipart(**fields):
-    parts = (f'--b\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in fields.items())
-    return "".join(parts) + "--b--\r\n"
-
-
-# `+2AA-` is U+D800 in UTF-7. The last two codecs raise inside Starlette's parser.
-@pytest.mark.parametrize("charset", ["utf-7", "punycode", "undefined"])
-@pytest.mark.parametrize(
-    "path,fields",
-    [
-        ("/admin/auth/logout", {"csrf_token": "+2AA-"}),
-        ("/admin/auth/login", {"csrf_token": "+2AA-", "username": "u", "password": "p"}),
-        ("/admin/auth/login", {"csrf_token": "t", "username": "u", "password": "p", "next": "/+2AA-"}),
-        ("/authorize", {**CONSENT, "client_state": "+2AA-"}),
-        ("/token", {"grant_type": "refresh_token", "refresh_token": "+2AA-"}),
-        ("/revoke", {"token": "+2AA-"}),
-    ],
-)
-def test_a_multipart_form_in_another_charset_is_a_400(raw, path, fields, charset):
-    raw.get("/admin/auth/login")
-    got = raw.post(
-        path,
-        content=_multipart(**fields),
-        headers={"content-type": f"multipart/form-data; boundary=b; charset={charset}"},
-    )
-    assert (got.status_code, got.json()) == (400, {"detail": "Multipart forms must be UTF-8"})
-
-
-FORM_DATA = "multipart/form-data; boundary=b"
-
-
-@pytest.mark.parametrize(
-    "content_type,refused",
-    [
-        (FORM_DATA, False),
-        (f"{FORM_DATA}; charset=utf-8", False),
-        (f"{FORM_DATA}; charset=UTF8", False),
-        (f'{FORM_DATA}; CharSet = "Utf-8"', False),
-        (f"{FORM_DATA}; charset*=utf-8''utf-7", False),  # ignored by the parser
-        (f"{FORM_DATA}; charset=utf-7; charset=utf-8", False),  # the last one counts
-        (f'{FORM_DATA}; x="; charset=utf-7"', False),
-        (f"{FORM_DATA}; charset=utf-8; charset=utf-7", True),
-        (f'{FORM_DATA};CHARSET= "utf-7"', True),
-        (f"{FORM_DATA}; charset=", True),
-        (f"{FORM_DATA}; charset=no-such-codec", True),
-        (f"{FORM_DATA}; charset=utf-8-sig", True),
-        (f"{FORM_DATA}; charset=utf-7; charset*=utf-8", True),
-    ],
-)
-def test_the_charset_is_read_as_starlette_reads_it(raw, monkeypatch, content_type, refused):
-    """Compared with the codec Starlette's own parser settles on."""
-    from starlette import formparsers
-
-    used = []
-    real = formparsers.MultiPartParser.parse
-
-    async def parse(self):
-        try:
-            return await real(self)
-        finally:
-            used.append(self._charset)
-
-    monkeypatch.setattr(formparsers.MultiPartParser, "parse", parse)
-    body = _multipart(token="t\u00e9")
-    got = raw.post("/token", content=body.encode(), headers={"content-type": content_type})
-    assert got.status_code == 400
-    assert (got.json() == {"detail": "Multipart forms must be UTF-8"}) is refused
-    assert used == ([] if refused else ["utf-8"])
-
-
-@pytest.mark.parametrize("path", ["/admin/auth/logout", "/admin/auth/login", "/authorize", "/token"])
-@pytest.mark.parametrize("value", ["%ED%A0%80", "%FF", "%00", "+2AA-"])
-def test_a_urlencoded_form_has_no_charset_to_choose(raw, path, value):
-    """`/revoke` looks its token up, so it is covered against PostgreSQL."""
-    raw.get("/admin/auth/login")
-    names = [*CONSENT, "state", "client_state", "csrf_token", "next", "username", "password", "token", "grant_type"]
-    got = raw.post(
-        path,
-        content="&".join(f"{name}={value}" for name in names),
-        headers={"content-type": "application/x-www-form-urlencoded; charset=utf-7"},
-        follow_redirects=False,
-    )
-    assert got.status_code < 500 and "Multipart" not in got.text
 
 
 @pytest.mark.parametrize("state", ["\u00e9", "\x00", "\U0001f600"])

@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from joserfc import jws
 from sqlalchemy import event, insert, select, update
-from starlette.requests import Request
 
 import test_oauth_cimd_pkjwt_pg as base
 from test_oauth_cimd_pkjwt_pg import *  # noqa: F401,F403  fixtures and helpers
@@ -173,8 +172,7 @@ async def test_oauth_page_statements_do_not_grow_with_registrations(db):
     )
 
 
-@pytest.mark.parametrize("name", ["max\x00", "ma\ud800x"])
-async def test_a_login_name_postgres_cannot_hold_is_a_401(db, name):
+async def test_a_login_name_postgres_cannot_hold_is_a_401(db):
     from src.auth.routes import login_submit
     from src.limiter import limiter
 
@@ -182,7 +180,7 @@ async def test_a_login_name_postgres_cannot_hold_is_a_401(db, name):
     req = request("/admin/auth/login")
     req.scope["session"] = {}
     async with db() as s:
-        assert (await login_submit(req, name, "pw", "/admin/", s)).status_code == 401
+        assert (await login_submit(req, "max\x00", "pw", "/admin/", s)).status_code == 401
 
 
 @pytest.mark.parametrize(
@@ -213,18 +211,3 @@ async def test_a_scope_change_on_an_expired_grant_says_so(db, aged, said):
         assert said in flash and scopes == {"offline_access readwrite"}
     else:
         assert flash is None and scopes == {"offline_access read"}
-
-
-@pytest.mark.parametrize("value", [b"%ED%A0%80", b"%FF", b"%00", b"%C3%A9"])
-async def test_a_urlencoded_revocation_of_odd_text_is_a_200(db, value):
-    from src.limiter import limiter
-
-    limiter.reset()
-    req = request("/revoke")
-    req.scope["headers"] += [(b"content-type", b"application/x-www-form-urlencoded; charset=utf-7")]
-
-    async def receive():
-        return {"type": "http.request", "body": b"token=" + value + b"&client_id=" + value, "more_body": False}
-
-    r = await oauth.revoke_token(Request(req.scope, receive))
-    assert (r.status_code, body(r)) == (200, {})
