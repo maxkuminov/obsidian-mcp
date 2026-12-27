@@ -8,6 +8,8 @@
 
 **D4. The login lookup still runs, with no name.** `username` is NOT NULL, so it matches nothing, and the path costs one round trip like any unknown user's. The page and the record show U+FFFD in place of each character the database cannot hold.
 
+**D5. The multipart charset is refused once, beside the body limit.** Every anonymous form route had its own way to raise on a decoded surrogate, and two codecs raise inside the parser. The check calls the parser and the codec lookup Starlette uses, on the same header, rather than matching text. The surrogate filters of D3 and D4 stay as a second line.
+
 ## Accepted limitations
 
 - L1 A route that reads its body holds what it already took (a rate-limit slot, a session) while a slow body arrives, as before the patch.

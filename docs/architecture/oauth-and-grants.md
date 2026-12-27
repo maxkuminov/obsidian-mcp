@@ -256,7 +256,8 @@ vanished from the page, so the operator saw a blank space that read as success.
   in this module directly.
 - **The token id in a panel scope change only names the grant.** The client's
   hourly refresh revokes the row the page was drawn from, so whether there is
-  anything to change is read from the live family, under its lock.
+  anything to change is read from the family, under its lock, with the page's
+  own status rule. An expired access token beside a valid refresh token is live.
 - **Never-approved clients are listed up to `UNUSED_CLIENTS_SHOWN` (20)**,
   newest first, with a line that says so. `/register` answers anyone, and the
   page runs statements for each client it lists.

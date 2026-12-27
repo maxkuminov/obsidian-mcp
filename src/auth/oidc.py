@@ -118,7 +118,7 @@ def begin(session: dict, next_url: str) -> tuple[str, Transaction]:
 def consume(session: dict, state: str) -> Transaction:
     expected = session.get(STATE_KEY)
     if (not isinstance(expected, str) or not state or len(state) > 128
-            or not hmac.compare_digest(expected, state)):
+            or not hmac.compare_digest(expected.encode(), state.encode())):
         raise LoginRefused("state")
     session.pop(STATE_KEY, None)
     tx = _transactions.pop(state, None)

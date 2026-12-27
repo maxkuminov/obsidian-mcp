@@ -236,8 +236,8 @@ async def revoke_grant_family(session, grant_id: str) -> int:
     return result.rowcount or 0
 
 
-async def live_family_scopes(session, grant_id: str) -> list[str]:
-    """The scope strings of every still-live token in a family.
+async def unrevoked_family_tokens(session, grant_id: str) -> list[OAuthToken]:
+    """Every token of a family that is not revoked, expired ones included.
 
     A family is normally uniform, but 014's backfill can merge two pre-014
     sessions of the same client and user — one `read`, one `readwrite`, or one
@@ -246,12 +246,12 @@ async def live_family_scopes(session, grant_id: str) -> list[str]:
     *uniform* scope read the whole set first.
     """
     result = await session.execute(
-        select(OAuthToken.scope).where(
+        select(OAuthToken).where(
             OAuthToken.grant_id == grant_id,
             OAuthToken.revoked == False,  # noqa: E712
         )
     )
-    return [row for row in result.scalars().all()]
+    return list(result.scalars().all())
 
 
 async def set_grant_family_scope(session, grant_id: str, scope: str) -> int:

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from joserfc import jws
 from sqlalchemy import event, insert, select, update
+from starlette.requests import Request
 
 import test_oauth_cimd_pkjwt_pg as base
 from test_oauth_cimd_pkjwt_pg import *  # noqa: F401,F403  fixtures and helpers
@@ -36,7 +37,7 @@ def sign_dup(key):
 @pytest.mark.parametrize("dup", [False, True])
 async def test_a_removed_key_dies_after_24h(db, origin, dup):
     tokens = await connect(origin)
-    await age_row(db, hours=24 * 60)
+    await age_row(db, hours=24 + 1 / 60)
     cimd.reset_state_for_tests()
     ca.reset_state_for_tests()
     origin.served[JWKS_URI] = [RSA_B]  # RSA_A was compromised and removed
@@ -182,3 +183,48 @@ async def test_a_login_name_postgres_cannot_hold_is_a_401(db, name):
     req.scope["session"] = {}
     async with db() as s:
         assert (await login_submit(req, name, "pw", "/admin/", s)).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "aged,said",
+    [
+        (["access", "refresh"], "has expired"),
+        (["access"], None),  # the refresh token still works: the grant is live
+        (["lifetime"], "has expired"),
+    ],
+)
+async def test_a_scope_change_on_an_expired_grant_says_so(db, aged, said):
+    await seed_dcr(db)
+    tid = await shown_token_id(db)
+    past = datetime.now(timezone.utc) - timedelta(minutes=1)
+    async with db() as s:
+        if aged == ["lifetime"]:
+            await s.execute(update(OAuthToken).values(grant_issued_at=past - timedelta(days=4000)))
+        else:
+            await s.execute(update(OAuthToken).where(OAuthToken.token_type.in_(aged)).values(expires_at=past))
+        await s.commit()
+    req = request("/admin/oauth/token/1/scope")
+    req.scope["session"] = {}
+    async with db() as s:
+        await panel.update_oauth_token_scope(tid, req, "read", s, panel._SingleUserSentinel())
+    flash = req.scope["session"].get("flash_oauth_error")
+    scopes = {t.scope for t in await live_tokens(db)}
+    if said:
+        assert said in flash and scopes == {"offline_access readwrite"}
+    else:
+        assert flash is None and scopes == {"offline_access read"}
+
+
+@pytest.mark.parametrize("value", [b"%ED%A0%80", b"%FF", b"%00", b"%C3%A9"])
+async def test_a_urlencoded_revocation_of_odd_text_is_a_200(db, value):
+    from src.limiter import limiter
+
+    limiter.reset()
+    req = request("/revoke")
+    req.scope["headers"] += [(b"content-type", b"application/x-www-form-urlencoded; charset=utf-7")]
+
+    async def receive():
+        return {"type": "http.request", "body": b"token=" + value + b"&client_id=" + value, "more_body": False}
+
+    r = await oauth.revoke_token(Request(req.scope, receive))
+    assert (r.status_code, body(r)) == (200, {})

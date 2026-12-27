@@ -1222,7 +1222,8 @@ async def _authorize_post(
             else:
                 expected_state = expected
             state_valid = isinstance(expected_state, str) and secrets.compare_digest(
-                expected_state, state
+                # Bytes: on text it raises for anything but ASCII.
+                expected_state.encode(), state.encode()
             )
         except (BadSignature, SignatureExpired):
             state_valid = False

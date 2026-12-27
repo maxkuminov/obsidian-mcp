@@ -47,11 +47,11 @@ from src.models.db import (
 )
 from src.oauth.grants import (
     grant_expired,
-    live_family_scopes,
     lock_account_guard,
     lock_grant,
     revoke_grant_family,
     set_grant_family_scope,
+    unrevoked_family_tokens,
 )
 from src.oauth import cimd
 from src.oauth.scope import (
@@ -2141,13 +2141,17 @@ async def update_oauth_token_scope(
     # case where deciding from one row leaves the others disagreeing.
     # Under the family's lock, so a refresh can't mint a pair in between.
     await lock_grant(session, token.grant_id)
-    live_scopes = await live_family_scopes(session, token.grant_id)
-    if not live_scopes:
+    family = await unrevoked_family_tokens(session, token.grant_id)
+    now = datetime.now(timezone.utc)
+    # The page's own rule. One token that still works, such as the refresh
+    # token beside an expired access token, keeps the grant changeable.
+    if all(_token_status(t, now, True) == "expired" for t in family):
+        ended = "has expired" if family else "is already revoked"
         _flash_oauth_error(
-            request, f"This access of '{client.client_name}' is already revoked, so its scope was not changed."
+            request, f"This access of '{client.client_name}' {ended}, so its scope was not changed."
         )
         return RedirectResponse("/admin/oauth", status_code=303)
-    has_offline = any("offline_access" in s.split() for s in live_scopes)
+    has_offline = any("offline_access" in t.scope.split() for t in family)
     desired = f"{scope} offline_access" if has_offline else scope
     granted = clamp_scope(desired, client.scope)
     if not granted:

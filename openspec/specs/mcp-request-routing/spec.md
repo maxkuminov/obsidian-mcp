@@ -1535,3 +1535,10 @@ For each such tool, the text content block sent beside `structuredContent` SHALL
 - **THEN** the API-key response SHALL equal `tests/fixtures/tools_list_full_v3.json`
 - **AND** the read-only grant's ordered tool names SHALL equal `tests/fixtures/tools_list_readonly_oauth.json`, and each of its entries SHALL equal the same-named entry of `tools_list_full_v3.json`, as `tests/test_issue_358_scoped_tools_list.py` already checks
 
+### Requirement: A WebSocket upgrade on the MCP mount SHALL be refused without an exception
+MCP is served over HTTP only. The server SHALL close a WebSocket connection to `/mcp/` with code 1008 before accepting it, and SHALL NOT look up a credential or raise an unhandled exception for it.
+
+#### Scenario: An anonymous upgrade
+- **WHEN** a client without a credential opens a WebSocket to `/mcp/`
+- **THEN** the only message sent SHALL be the close, and no traceback SHALL be logged
+
