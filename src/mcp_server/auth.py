@@ -557,7 +557,12 @@ class APIKeyMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
-        if scope["type"] not in ("http", "websocket"):
+        if scope["type"] == "websocket":
+            # MCP is served over HTTP only. `Request` below refuses the scope
+            # with an AssertionError, a traceback for each anonymous upgrade.
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 

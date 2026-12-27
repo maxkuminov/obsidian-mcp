@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, sta
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth.passwords import (
@@ -47,10 +47,11 @@ from src.models.db import (
 )
 from src.oauth.grants import (
     grant_expired,
-    live_family_scopes,
     lock_account_guard,
+    lock_grant,
     revoke_grant_family,
     set_grant_family_scope,
+    unrevoked_family_tokens,
 )
 from src.oauth import cimd
 from src.oauth.scope import (
@@ -1665,6 +1666,9 @@ GRANT_HISTORY_LIMIT = 5
 # recent revocation.
 CLIENT_DEAD_TOKEN_SCAN_LIMIT = 500
 
+#: Registrations nobody has approved yet that `/admin/oauth` lists, newest first.
+UNUSED_CLIENTS_SHOWN = 20
+
 
 def _token_status(token, now: datetime, owner_active: bool) -> str:
     """The status of one token row, strictest reason first.
@@ -1804,6 +1808,23 @@ def _grant_view(grant_id: str, family: list, now: datetime, active_by_owner: dic
     }
 
 
+def _listed_clients(uid: int | None):
+    """The clients `/admin/oauth` lists, newest first: every one that was ever
+    approved, and the `UNUSED_CLIENTS_SHOWN` newest others, plus one that says
+    there are more. `/register` answers anyone, and the page runs statements for
+    each client it lists, so an anonymous flood decided how long it took."""
+    q = select(OAuthClient)
+    if uid is not None:
+        q = q.where(OAuthClient.user_id == uid)
+    never_used = and_(
+        OAuthClient.last_used_at.is_(None),
+        ~exists().where(OAuthToken.client_id == OAuthClient.client_id),
+    )
+    newest = q.with_only_columns(OAuthClient.id).where(never_used)
+    newest = newest.order_by(OAuthClient.created_at.desc()).limit(UNUSED_CLIENTS_SHOWN + 1)
+    return q.where(or_(~never_used, OAuthClient.id.in_(newest))).order_by(OAuthClient.created_at.desc())
+
+
 @router.get("/oauth", response_class=HTMLResponse)
 async def oauth_page(
     request: Request,
@@ -1812,10 +1833,7 @@ async def oauth_page(
 ):
     uid = _scope_user_id(user)
     now = datetime.now(timezone.utc)
-    q = select(OAuthClient).order_by(OAuthClient.created_at.desc())
-    if uid is not None:
-        q = q.where(OAuthClient.user_id == uid)
-    result = await session.execute(q)
+    result = await session.execute(_listed_clients(uid))
     client_rows = list(result.scalars().all())
 
     # Tokens inherit their client's scope, but we also scope tokens by
@@ -1872,6 +1890,14 @@ async def oauth_page(
 
     active_by_owner = await _owner_active_map(session, owner_ids)
 
+    unused = [
+        c for c in client_rows
+        if getattr(c, "last_used_at", None) is None and not tokens_by_client[c.client_id]
+    ]
+    unused_hidden = len(unused) > UNUSED_CLIENTS_SHOWN
+    if unused_hidden:
+        client_rows.remove(unused[-1])
+
     clients = []
     for c in client_rows:
         # Group into grant families. `grant_id` is NOT NULL (migration 014) and
@@ -1920,6 +1946,7 @@ async def oauth_page(
 
     return templates.TemplateResponse(request, "oauth.html", _panel_context(request, user, {
         "active": "oauth", "clients": clients, "flash_error": flash_error,
+        "unused_hidden": unused_hidden,
     }))
 
 
@@ -2083,8 +2110,9 @@ async def update_oauth_token_scope(
     if scope not in ("read", "readwrite"):
         return RedirectResponse("/admin/oauth", status_code=303)
     token = await _assert_oauth_token_owner(session, token_id, user, request=request)
-    if token.revoked:
-        return RedirectResponse("/admin/oauth", status_code=303)
+    # The token names the grant. It may well be revoked itself, as the client's
+    # hourly refresh revokes the one the page was drawn from, so whether there
+    # is anything left to change is read from the family, below.
 
     client = (
         await session.execute(
@@ -2111,8 +2139,19 @@ async def update_oauth_token_scope(
     # them may carry the marker while the other does not. The write below is
     # uniform either way, which is the point — a mixed family is exactly the
     # case where deciding from one row leaves the others disagreeing.
-    live_scopes = await live_family_scopes(session, token.grant_id)
-    has_offline = any("offline_access" in s.split() for s in live_scopes)
+    # Under the family's lock, so a refresh can't mint a pair in between.
+    await lock_grant(session, token.grant_id)
+    family = await unrevoked_family_tokens(session, token.grant_id)
+    now = datetime.now(timezone.utc)
+    # The page's own rule. One token that still works, such as the refresh
+    # token beside an expired access token, keeps the grant changeable.
+    if all(_token_status(t, now, True) == "expired" for t in family):
+        ended = "has expired" if family else "is already revoked"
+        _flash_oauth_error(
+            request, f"This access of '{client.client_name}' {ended}, so its scope was not changed."
+        )
+        return RedirectResponse("/admin/oauth", status_code=303)
+    has_offline = any("offline_access" in t.scope.split() for t in family)
     desired = f"{scope} offline_access" if has_offline else scope
     granted = clamp_scope(desired, client.scope)
     if not granted:

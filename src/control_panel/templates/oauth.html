@@ -201,6 +201,9 @@
             {% endif %}
         </div>
         {% endfor %}
+        {% if unused_hidden %}
+        <div class="u-font-size-12px u-color-text-3">Older registrations that were never approved are not listed.</div>
+        {% endif %}
     </div>
 
     {% endif %}

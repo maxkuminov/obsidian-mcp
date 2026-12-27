@@ -14,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
@@ -1103,6 +1104,87 @@ class MCPSlashRewriteMiddleware:
         await self.app(scope, receive, send)
 
 
+class BodyLimitMiddleware:
+    """Refuse a body larger than a form or a small JSON document needs, with a 413.
+
+    The panel, the sign-in, consent and OAuth routes read their body whole
+    before they check anything, so without a bound an anonymous caller chose
+    how much memory each request held. `/mcp` has its own body budget and
+    `/transfer/` streams under its own limits, so both pass through.
+
+    A declared length over the limit is refused at once. Otherwise the body is
+    read, up to the limit, when the app first asks for it, and handed on whole:
+    a 404 or a rate-limit 429 waits for no body. Past the limit the 413 is sent
+    from here and the app is told the client left, the one ending every route
+    already has to survive; whatever it still answers is dropped.
+    """
+
+    LIMIT = 1024 * 1024
+    OAUTH_LIMIT = 64 * 1024
+    _OAUTH_PATHS = frozenset({"/register", "/token", "/revoke"})
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if (
+            scope["type"] != "http"
+            or scope["method"] in ("GET", "HEAD", "OPTIONS")
+            or scope["path"].startswith(("/mcp/", "/transfer/"))
+        ):
+            await self.app(scope, receive, send)
+            return
+        limit = self.OAUTH_LIMIT if scope["path"].rstrip("/") in self._OAUTH_PATHS else self.LIMIT
+        declared = dict(scope.get("headers", [])).get(b"content-length", b"")
+        if declared.isdigit() and int(declared[:20]) > limit:
+            await self._refuse(scope, receive, send)
+            return
+        body = bytearray()
+        started = delivered = ended = refused = False
+
+        async def bounded_receive():
+            nonlocal delivered, ended, refused
+            if ended:
+                return {"type": "http.disconnect"}
+            if delivered:
+                return await receive()
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    ended = True  # the client left before the body ended
+                    return message
+                body.extend(message.get("body", b""))
+                if len(body) > limit:
+                    ended = True
+                    if not started:
+                        refused = True
+                        await self._refuse(scope, receive, send)
+                    return {"type": "http.disconnect"}
+                if not message.get("more_body", False):
+                    delivered = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+        async def guarded_send(message):
+            nonlocal started
+            if refused:
+                return
+            started = True
+            await send(message)
+
+        try:
+            await self.app(scope, bounded_receive, guarded_send)
+        except ClientDisconnect:
+            if not ended:
+                raise
+
+    @staticmethod
+    async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
+        response = JSONResponse(
+            {"detail": "Request body too large"}, status_code=413, headers={"Connection": "close"}
+        )
+        await response(scope, receive, send)
+
+
 class RootMCPProxyMiddleware:
     """Intercept POST/GET/DELETE to / with Bearer token and route to MCP.
 
@@ -1117,8 +1199,8 @@ class RootMCPProxyMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] == "http" and scope["path"] in ("/", ""):
             headers = dict(scope.get("headers", []))
-            auth = headers.get(b"authorization", b"").decode()
-            if auth.startswith("Bearer "):
+            # Bytes, as sent (they need not be UTF-8), and the scheme in any case.
+            if headers.get(b"authorization", b"")[:7].lower() == b"bearer ":
                 # Rewrite into the normal mounted MCP route. Calling the MCP
                 # handler directly here would bypass every middleware already
                 # wrapped by ``self.app`` (TrustedHost, CORS, proxy headers,
@@ -1127,6 +1209,8 @@ class RootMCPProxyMiddleware:
         await self.app(scope, receive, send)
 
 
+# Inside the root proxy, so a call to `/` with a Bearer is seen as `/mcp/`.
+app.add_middleware(BodyLimitMiddleware)
 app.add_middleware(RootMCPProxyMiddleware)
 app.add_middleware(MCPSlashRewriteMiddleware)
 

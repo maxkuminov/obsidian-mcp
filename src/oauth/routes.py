@@ -15,6 +15,7 @@ from sqlalchemy import and_, case, func, not_, select
 from sqlalchemy import null as sa_null
 from sqlalchemy import update as sa_update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from starlette.datastructures import FormData
 
 from src.auth.session import get_active_session_user
 from src.config import settings
@@ -827,9 +828,22 @@ def _query_resources(request) -> list:
         return []
 
 
+async def _text_form(request):
+    """The submitted form without the fields that are not text.
+
+    A multipart caller can send any field as a file part. That can't be a
+    credential or an identifier, and hashing one raises, so it counts as a
+    field that was not sent.
+    """
+    form = await request.form()
+    if not isinstance(form, FormData):  # handlers are called with stand-ins
+        return form
+    return FormData([(key, value) for key, value in form.multi_items() if isinstance(value, str)])
+
+
 async def _form_resources(request) -> list:
     try:
-        return _getlist(await request.form(), "resource")
+        return _getlist(await _text_form(request), "resource")
     except Exception:  # noqa: BLE001 - handlers are called with stand-ins
         return []
 
@@ -1199,7 +1213,8 @@ async def _authorize_post(
             else:
                 expected_state = expected
             state_valid = isinstance(expected_state, str) and secrets.compare_digest(
-                expected_state, state
+                # Bytes: on text it raises for anything but ASCII.
+                expected_state.encode(), state.encode()
             )
         except (BadSignature, SignatureExpired):
             state_valid = False
@@ -1758,7 +1773,7 @@ async def token_endpoint(request: Request):
     # A body that does not parse is classified without a re-read (#357).
     oauth_resource.set_fixed(request, oauth_resource.UNCLASSIFIED_MALFORMED)
     try:
-        form = await request.form()
+        form = await _text_form(request)
     except Exception:
         oauth_resource.finish(request)
         raise
@@ -2876,7 +2891,7 @@ async def _handle_refresh(form, request=None):
 @router.post("/revoke")
 @limiter.limit("20/minute")
 async def revoke_token(request: Request):
-    form = await request.form()
+    form = await _text_form(request)
     token = form.get("token")
     client_id = form.get("client_id")
 

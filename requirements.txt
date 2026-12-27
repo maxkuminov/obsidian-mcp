@@ -5,6 +5,9 @@
 # one. Since 0.142 fastapi requires opentelemetry-api (no-op without an SDK;
 # exporter auto-setup is opt-in since 0.143 and not enabled here).
 fastapi==0.162.0
+# From 1.11.2 at the latest, multipart fields are always read as UTF-8; 1.10.0 used
+# the caller's charset, and some of those raise.
+starlette>=1.11.2
 uvicorn[standard]==0.52.3
 # CVE-2026-53539 (fixable HIGH flagged by the Trivy deploy gate) was fixed in
 # 0.0.30 and remains fixed here.

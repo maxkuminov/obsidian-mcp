@@ -231,7 +231,13 @@ async def login_submit(
     # Constant error message: don't leak whether the username exists.
     invalid_msg = "Invalid credentials"
 
-    result = await session.execute(select(User).where(User.username == normalized))
+    # PostgreSQL text cannot hold a NUL, and the driver raises on one. No account
+    # has such a name, so the lookup runs with none in its place, and the page
+    # and the record show a replacement character.
+    lookup = None if "\x00" in normalized else normalized
+    normalized = normalized.replace("\x00", "\ufffd")
+
+    result = await session.execute(select(User).where(User.username == lookup))
     user = result.scalar_one_or_none()
 
     # The per-account budget, additive to the 5/min per-address limit above and

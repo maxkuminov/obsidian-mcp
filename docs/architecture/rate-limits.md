@@ -128,6 +128,13 @@ nothing to slow it and nothing to tell it to stop.
 | K | Key-creation budget (#323) — *upstream of every row above: it bounds how fast new principals appear* | `POST /api/keys` **and** `POST /admin/keys/create`, after validation, the unlimited rule and the cap | account (exact) **and** trusted address, both must admit | 10 / account and 20 / address per 3600 s (`KEY_CREATION_ACCOUNT_LIMIT`, `KEY_CREATION_ADDRESS_LIMIT`, `KEY_CREATION_WINDOW_SECONDS`; null ⇒ that counter off) | JSON **429** + `Retry-After`; form flash + 303 | `key_creation_throttled` event; no `usage_logs` row |
 | K2 | Active-key cap (#323) | the same two routes, under a `users` row lock | non-admin account | 25 active keys (`KEY_MAX_ACTIVE_PER_ACCOUNT`; null ⇒ off); admins and single-user exempt | JSON **409**; form flash + 303 | none — an ordinary, visible quota |
 
+The body-memory budget covers `/mcp` only. Every other route reads its body whole before it checks
+anything, so `BodyLimitMiddleware` (`src/main.py`) answers 413 past 1 MiB, or 64 KiB on `/register`,
+`/token` and `/revoke`, declared or counted. `/transfer/` has its own limits. The count runs inside
+`receive()`, when the route first reads, so a 404 or slowapi's 429 on `/token` waits for no body (the
+`/token` refusal may not read one, `security-event-logging`). Past the limit the middleware sends the 413
+itself and the route sees a client disconnect; a route must therefore never act on a body it failed to read.
+
 The twelve write-class tools (L3) are `create_note`, `edit_note`, `move_note`,
 `delete_note`, `set_frontmatter`, `write_file`, `delete_file`,
 `import_from_url`, since #428 `complete_task`, `update_task` and
